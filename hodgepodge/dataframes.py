@@ -12,6 +12,7 @@ from hodgepodge.constants import CSV, JSON, JSONL, PARQUET, GZIP, YAML, FILE_EXT
 import hodgepodge.files
 
 
+# TODO
 def read_dataframe(path: str, file_type: Optional[str] = None) -> pl.DataFrame:
     """
     Read a dataframe from a file.
@@ -82,7 +83,7 @@ def write_dataframe(
 
 def convert_parquet_binary_columns_to_strings(df: pl.DataFrame, schema: pa.Schema) -> pl.DataFrame:
     """
-    Convert UUID and JSON columns, which Polars reads as raw bytes, to strings.
+    Convert UUID, JSON, and date columns to strings.
 
     Parquet stores both as binary values with a logical type annotation, and DuckDB writes `UUID` and `JSON` columns
     this way. Polars has neither type, so it returns `bytes`. The Arrow schema of the file says which columns (including
@@ -90,6 +91,7 @@ def convert_parquet_binary_columns_to_strings(df: pl.DataFrame, schema: pa.Schem
 
     - UUIDs become canonical UUID strings (e.g. `134c704f-9b21-4f2e-91b3-4a467353bcc0`)
     - JSON values become JSON text (e.g. `{"engine": "Vulnogram 0.1.0-dev"}`)
+    - Dates become ISO 8601 strings (e.g. `2026-01-01`)
     """
     exprs = []
     for field in schema:
@@ -111,8 +113,12 @@ def _is_json_type(dtype: pa.DataType) -> bool:
     return _is_extension_type(dtype, 'arrow.json')
 
 
+def _is_date_type(dtype: pa.DataType) -> bool:
+    return pa.types.is_date(dtype)
+
+
 def _needs_conversion(dtype: pa.DataType) -> bool:
-    if _is_uuid_type(dtype) or _is_json_type(dtype):
+    if _is_uuid_type(dtype) or _is_json_type(dtype) or _is_date_type(dtype):
         return True
     if pa.types.is_struct(dtype):
         return any(_needs_conversion(dtype.field(i).type) for i in range(dtype.num_fields))
@@ -123,10 +129,11 @@ def _needs_conversion(dtype: pa.DataType) -> bool:
 
 def _to_string_expr(expr: pl.Expr, dtype: pa.DataType, pl_dtype: pl.DataType) -> pl.Expr:
     """
-    Build an expression that converts the UUID and JSON values in `expr` to strings.
+    Build an expression that converts the UUID, JSON, and date values in `expr` to strings.
 
-    `dtype` is the column's Arrow type and `pl_dtype` is its type in Polars. Polars reads these values as `Binary`,
-    or as an `Extension` type when the file includes Arrow schema metadata (e.g. files written by pyarrow).
+    `dtype` is the column's Arrow type and `pl_dtype` is its type in Polars. Polars reads UUID and JSON values as
+    `Binary`, or as an `Extension` type when the file includes Arrow schema metadata (e.g. files written by pyarrow).
+    Dates (`datetime.date`) are read as `Date` and become ISO 8601 strings (e.g. `2026-01-01`).
     """
     if isinstance(pl_dtype, pl.BaseExtension) and (_is_uuid_type(dtype) or _is_json_type(dtype)):
         expr = expr.ext.storage()
@@ -139,6 +146,8 @@ def _to_string_expr(expr: pl.Expr, dtype: pa.DataType, pl_dtype: pl.DataType) ->
     if _is_json_type(dtype):
         # JSON is UTF-8 text, so the bytes can be cast as-is (a no-op if Polars already read it as a string)
         return expr.cast(pl.String)
+    if _is_date_type(dtype):
+        return expr.dt.strftime('%Y-%m-%d')
     if pa.types.is_struct(dtype):
         pl_fields = {f.name: f.dtype for f in pl_dtype.fields}
         fields = []

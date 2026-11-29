@@ -123,3 +123,26 @@ class TestDataFrames(TestCase):
                 {'x_generator': '{"engine": "Vulnogram 0.1.0-dev"}', 'source': {'defect': '{"id": 1}', 'discovery': 'INTERNAL'}, 'todo': ['[]', '{"a": null}']},
                 {'x_generator': '"cveClient/1.0.15"', 'source': None, 'todo': []},
             ])
+
+    def test_read_parquet_file_with_date_columns(self):
+        import datetime
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        a = datetime.date(2026, 1, 1)
+        b = datetime.date(2026, 7, 31)
+        table = pa.table({
+            'published': pa.array([a, None], pa.date32()),
+            'updated': pa.array([a, b], pa.date64()),
+            'meta': pa.array([{'reserved': b}, None], pa.struct([('reserved', pa.date32())])),
+            'history': pa.array([[a, b], []], pa.list_(pa.date32())),
+        })
+        with tempfile.NamedTemporaryFile(mode='w+b', suffix='.parquet') as file:
+            pq.write_table(table, file.name)
+
+            df = dataframes.read_dataframe(file.name)
+            self.assertEqual(df.schema['published'], pl.String)
+            self.assertEqual(df.to_dicts(), [
+                {'published': '2026-01-01', 'updated': '2026-01-01', 'meta': {'reserved': '2026-07-31'}, 'history': ['2026-01-01', '2026-07-31']},
+                {'published': None, 'updated': '2026-07-31', 'meta': None, 'history': []},
+            ])
