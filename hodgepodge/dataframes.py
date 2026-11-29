@@ -3,6 +3,8 @@ import json
 from typing import Optional
 
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 import yaml
 
 from hodgepodge.json_encoder import JSONEncoder
@@ -29,6 +31,7 @@ def read_dataframe(path: str, file_type: Optional[str] = None) -> pl.DataFrame:
         df = pl.read_ndjson(path)
     elif file_type == PARQUET:
         df = pl.read_parquet(path)
+        df = convert_parquet_binary_columns_to_strings(df, pq.read_schema(path))
     elif file_type == YAML:
         data = yaml.safe_load(open(path))
         df = pl.DataFrame(data)
@@ -75,6 +78,81 @@ def write_dataframe(
             yaml.dump(rows, f)
     else:
         raise ValueError(f'Unsupported file and compression type combo (file type: {file_type}, compression type: {compression_type}, path: {path})')
+
+
+def convert_parquet_binary_columns_to_strings(df: pl.DataFrame, schema: pa.Schema) -> pl.DataFrame:
+    """
+    Convert UUID and JSON columns, which Polars reads as raw bytes, to strings.
+
+    Parquet stores both as binary values with a logical type annotation, and DuckDB writes `UUID` and `JSON` columns
+    this way. Polars has neither type, so it returns `bytes`. The Arrow schema of the file says which columns (including
+    fields nested in structs and lists) have these types:
+
+    - UUIDs become canonical UUID strings (e.g. `134c704f-9b21-4f2e-91b3-4a467353bcc0`)
+    - JSON values become JSON text (e.g. `{"engine": "Vulnogram 0.1.0-dev"}`)
+    """
+    exprs = []
+    for field in schema:
+        if field.name in df.columns and _needs_conversion(field.type):
+            expr = _to_string_expr(pl.col(field.name), field.type, df.schema[field.name])
+            exprs.append(expr.alias(field.name))
+    return df.with_columns(exprs) if exprs else df
+
+
+def _is_extension_type(dtype: pa.DataType, name: str) -> bool:
+    return isinstance(dtype, pa.BaseExtensionType) and dtype.extension_name == name
+
+
+def _is_uuid_type(dtype: pa.DataType) -> bool:
+    return _is_extension_type(dtype, 'arrow.uuid')
+
+
+def _is_json_type(dtype: pa.DataType) -> bool:
+    return _is_extension_type(dtype, 'arrow.json')
+
+
+def _needs_conversion(dtype: pa.DataType) -> bool:
+    if _is_uuid_type(dtype) or _is_json_type(dtype):
+        return True
+    if pa.types.is_struct(dtype):
+        return any(_needs_conversion(dtype.field(i).type) for i in range(dtype.num_fields))
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        return _needs_conversion(dtype.value_type)
+    return False
+
+
+def _to_string_expr(expr: pl.Expr, dtype: pa.DataType, pl_dtype: pl.DataType) -> pl.Expr:
+    """
+    Build an expression that converts the UUID and JSON values in `expr` to strings.
+
+    `dtype` is the column's Arrow type and `pl_dtype` is its type in Polars. Polars reads these values as `Binary`,
+    or as an `Extension` type when the file includes Arrow schema metadata (e.g. files written by pyarrow).
+    """
+    if isinstance(pl_dtype, pl.BaseExtension) and (_is_uuid_type(dtype) or _is_json_type(dtype)):
+        expr = expr.ext.storage()
+
+    if _is_uuid_type(dtype):
+        h = expr.bin.encode('hex')
+        return pl.concat_str([
+            h.str.slice(0, 8), h.str.slice(8, 4), h.str.slice(12, 4), h.str.slice(16, 4), h.str.slice(20, 12),
+        ], separator='-')
+    if _is_json_type(dtype):
+        # JSON is UTF-8 text, so the bytes can be cast as-is (a no-op if Polars already read it as a string)
+        return expr.cast(pl.String)
+    if pa.types.is_struct(dtype):
+        pl_fields = {f.name: f.dtype for f in pl_dtype.fields}
+        fields = []
+        for i in range(dtype.num_fields):
+            child = dtype.field(i)
+            field_expr = expr.struct.field(child.name)
+            if _needs_conversion(child.type):
+                field_expr = _to_string_expr(field_expr, child.type, pl_fields[child.name])
+            fields.append(field_expr.alias(child.name))
+        # Rebuilding a struct turns null structs into structs of nulls, so carry the nulls over
+        return pl.when(expr.is_null()).then(None).otherwise(pl.struct(fields))
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        return expr.list.eval(_to_string_expr(pl.element(), dtype.value_type, pl_dtype.inner))
+    return expr
 
 
 def replace_binary_dtype(dtype: pl.DataType, target: pl.DataType = pl.String) -> pl.DataType:

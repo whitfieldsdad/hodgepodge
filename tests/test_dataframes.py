@@ -58,3 +58,68 @@ class TestDataFrames(TestCase):
             df = dataframes.read_dataframe(file.name)
             self.assertEqual(df.shape, (3, 3))
             self.assertEqual(set(df.columns), {'fruit', 'colour', 'quantity'})
+
+    def test_read_parquet_file_with_uuid_columns(self):
+        import uuid
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        a = uuid.UUID('134c704f-9b21-4f2e-91b3-4a467353bcc0')
+        b = uuid.UUID('af854a3a-2127-422b-91ae-364da2000000')
+        # pyarrow can't build nested extension arrays from Python objects, so build them from their storage
+        def uuids(values):
+            storage = pa.array([v.bytes if v else None for v in values], pa.binary(16))
+            return pa.ExtensionArray.from_storage(pa.uuid(), storage)
+
+        org = pa.StructArray.from_arrays(
+            [uuids([b, None]), pa.array(['CVE', None])],
+            names=['orgId', 'shortName'],
+            mask=pa.array([False, True]),
+        )
+        orgs = pa.ListArray.from_arrays(
+            pa.array([0, 1, 1], pa.int32()),
+            pa.StructArray.from_arrays([uuids([a]), pa.array(['CISA-ADP'])], names=['orgId', 'shortName']),
+        )
+        table = pa.table({
+            'id': uuids([a, None]),
+            'name': ['CISA-ADP', 'CVE'],
+            'org': org,
+            'orgs': orgs,
+        })
+        with tempfile.NamedTemporaryFile(mode='w+b', suffix='.parquet') as file:
+            pq.write_table(table, file.name)
+
+            df = dataframes.read_dataframe(file.name)
+            self.assertEqual(df.schema['id'], pl.String)
+            self.assertEqual(df.to_dicts(), [
+                {'id': str(a), 'name': 'CISA-ADP', 'org': {'orgId': str(b), 'shortName': 'CVE'}, 'orgs': [{'orgId': str(a), 'shortName': 'CISA-ADP'}]},
+                {'id': None, 'name': 'CVE', 'org': None, 'orgs': []},
+            ])
+
+    def test_read_parquet_file_with_json_columns(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        def json_values(values):
+            return pa.ExtensionArray.from_storage(pa.json_(), pa.array(values, pa.string()))
+
+        source = pa.StructArray.from_arrays(
+            [json_values(['{"id": 1}', None]), pa.array(['INTERNAL', None])],
+            names=['defect', 'discovery'],
+            mask=pa.array([False, True]),
+        )
+        table = pa.table({
+            'x_generator': json_values(['{"engine": "Vulnogram 0.1.0-dev"}', '"cveClient/1.0.15"']),
+            'source': source,
+            'todo': pa.ListArray.from_arrays(pa.array([0, 2, 2], pa.int32()), json_values(['[]', '{"a": null}'])),
+        })
+        with tempfile.NamedTemporaryFile(mode='w+b', suffix='.parquet') as file:
+            pq.write_table(table, file.name)
+            self.assertIn('(JSON)', str(pq.ParquetFile(file.name).schema))
+
+            df = dataframes.read_dataframe(file.name)
+            self.assertEqual(df.schema['x_generator'], pl.String)
+            self.assertEqual(df.to_dicts(), [
+                {'x_generator': '{"engine": "Vulnogram 0.1.0-dev"}', 'source': {'defect': '{"id": 1}', 'discovery': 'INTERNAL'}, 'todo': ['[]', '{"a": null}']},
+                {'x_generator': '"cveClient/1.0.15"', 'source': None, 'todo': []},
+            ])
