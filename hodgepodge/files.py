@@ -1,12 +1,14 @@
 import dataclasses
 import fnmatch
+import gzip
+import json
 from sys import path
 import hodgepodge.strings
 import os
 import threading
 from typing import Iterable, Iterator, List, Optional, Set, Tuple, Union
 from dataclasses import dataclass
-from hodgepodge.constants import FILE_EXTENSIONS_TO_FILE_TYPES, FILE_TYPES_TO_FILE_EXTENSIONS
+from hodgepodge.constants import FILE_EXTENSIONS_TO_FILE_TYPES, FILE_TYPES_TO_FILE_EXTENSIONS, GZIP, JSON, JSONL
 from hodgepodge.hashing import DEFAULT_FILE_HASHING_BLOCK_SIZE, Hash
 from hodgepodge import hashing, dataframes
 import concurrent.futures
@@ -139,8 +141,34 @@ def read_documents_from_files(paths: Iterable[str]) -> Iterator[dict]:
 
 
 def read_documents_from_file(path: str) -> Iterator[dict]:
-    df = dataframes.read_dataframe(path)
-    yield from df.iter_rows(named=True)
+    """
+    Read documents from a file.
+
+    JSON and JSONL files are parsed directly rather than through a dataframe: documents in these files may use different
+    types for the same field (e.g. a string in one document and an object in another), which a dataframe column can't
+    hold.
+    """
+    file_type, compression_type = get_file_and_compression_type_from_path(path)
+    if file_type in (JSON, JSONL):
+        yield from _read_documents_from_json_file(path, file_type, compression_type)
+    else:
+        df = dataframes.read_dataframe(path)
+        yield from df.iter_rows(named=True)
+
+
+def _read_documents_from_json_file(path: str, file_type: str, compression_type: Optional[str]) -> Iterator[dict]:
+    opener = gzip.open if compression_type == GZIP else open
+    with opener(path, 'rt', encoding='utf-8') as f:
+        if file_type == JSONL:
+            for line in f:
+                if line.strip():
+                    yield json.loads(line)
+        else:
+            data = json.load(f)
+            if isinstance(data, list):
+                yield from data
+            else:
+                yield data
 
 
 def get_non_overlapping_paths(paths: Iterable[str]) -> Set[str]:

@@ -1,6 +1,8 @@
 from unittest import TestCase
 from hodgepodge import files, dataframes
 
+import gzip
+import json
 import polars as pl
 import shutil
 import tempfile
@@ -73,6 +75,25 @@ class TestFiles(TestCase):
         expected = os.path.expanduser(home)
         result = files.get_real_path(home)
         self.assertEqual(result, expected)
+
+    def test_read_documents_from_file_with_mixed_types(self):
+        # The same field holds different types in different documents, so these can't be read into a dataframe
+        rows = [{'id': i, 'generator': None} for i in range(200)] + [
+            {'id': 200, 'generator': 'vulnogram'},
+            {'id': 201, 'generator': ['a', 'b']},
+            {'id': 202, 'generator': {'engine': 'Vulnogram 0.1.0-dev'}},
+        ]
+        for suffix in ['.json', '.json.gz', '.jsonl', '.jsonl.gz']:
+            with self.subTest(suffix=suffix):
+                path = os.path.join(self.tempdir, f'mixed{suffix}')
+                opener = gzip.open if suffix.endswith('.gz') else open
+                with opener(path, 'wt', encoding='utf-8') as f:
+                    if '.jsonl' in suffix:
+                        f.write('\n'.join(json.dumps(row) for row in rows) + '\n')
+                    else:
+                        json.dump(rows, f)
+                result = list(files.read_documents_from_file(path))
+                self.assertEqual(rows, result)
 
     def test_read_documents_from_file(self):
         rows = [
