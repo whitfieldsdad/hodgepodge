@@ -12,7 +12,6 @@ from hodgepodge.constants import CSV, JSON, JSONL, PARQUET, GZIP, YAML, FILE_EXT
 import hodgepodge.files
 
 
-# TODO
 def read_dataframe(path: str, file_type: Optional[str] = None) -> pl.DataFrame:
     """
     Read a dataframe from a file.
@@ -32,7 +31,7 @@ def read_dataframe(path: str, file_type: Optional[str] = None) -> pl.DataFrame:
         df = pl.read_ndjson(path)
     elif file_type == PARQUET:
         df = pl.read_parquet(path)
-        df = convert_parquet_binary_columns_to_strings(df, pq.read_schema(path))
+        df = convert_parquet_logical_types_to_strings(df, pq.read_schema(path))
     elif file_type == YAML:
         data = yaml.safe_load(open(path))
         df = pl.DataFrame(data)
@@ -81,17 +80,20 @@ def write_dataframe(
         raise ValueError(f'Unsupported file and compression type combo (file type: {file_type}, compression type: {compression_type}, path: {path})')
 
 
-def convert_parquet_binary_columns_to_strings(df: pl.DataFrame, schema: pa.Schema) -> pl.DataFrame:
+def convert_parquet_logical_types_to_strings(df: pl.DataFrame, schema: pa.Schema) -> pl.DataFrame:
     """
-    Convert UUID, JSON, and date columns to strings.
+    Convert columns with UUID, JSON, date, timestamp, and time logical types to strings.
 
-    Parquet stores both as binary values with a logical type annotation, and DuckDB writes `UUID` and `JSON` columns
-    this way. Polars has neither type, so it returns `bytes`. The Arrow schema of the file says which columns (including
-    fields nested in structs and lists) have these types:
+    Parquet stores UUID and JSON values as binary values with a logical type annotation, and DuckDB writes `UUID` and
+    `JSON` columns this way. Polars has neither type, so it returns `bytes`. Polars reads dates, timestamps, and times as
+    `datetime` objects, which aren't JSON-serializable. The Arrow schema of the file says which columns (including fields
+    nested in structs and lists) have these types:
 
     - UUIDs become canonical UUID strings (e.g. `134c704f-9b21-4f2e-91b3-4a467353bcc0`)
     - JSON values become JSON text (e.g. `{"engine": "Vulnogram 0.1.0-dev"}`)
     - Dates become ISO 8601 strings (e.g. `2026-01-01`)
+    - Timestamps become ISO 8601 strings (e.g. `2026-01-01T06:00:00`, or `2026-01-01T06:00:00+00:00` with a time zone)
+    - Times become ISO 8601 strings (e.g. `06:00:00`)
     """
     exprs = []
     for field in schema:
@@ -117,8 +119,17 @@ def _is_date_type(dtype: pa.DataType) -> bool:
     return pa.types.is_date(dtype)
 
 
+def _is_timestamp_type(dtype: pa.DataType) -> bool:
+    return pa.types.is_timestamp(dtype)
+
+
+def _is_time_type(dtype: pa.DataType) -> bool:
+    return pa.types.is_time(dtype)
+
+
 def _needs_conversion(dtype: pa.DataType) -> bool:
-    if _is_uuid_type(dtype) or _is_json_type(dtype) or _is_date_type(dtype):
+    if _is_uuid_type(dtype) or _is_json_type(dtype) or _is_date_type(dtype) or _is_timestamp_type(dtype) or \
+            _is_time_type(dtype):
         return True
     if pa.types.is_struct(dtype):
         return any(_needs_conversion(dtype.field(i).type) for i in range(dtype.num_fields))
@@ -129,11 +140,13 @@ def _needs_conversion(dtype: pa.DataType) -> bool:
 
 def _to_string_expr(expr: pl.Expr, dtype: pa.DataType, pl_dtype: pl.DataType) -> pl.Expr:
     """
-    Build an expression that converts the UUID, JSON, and date values in `expr` to strings.
+    Build an expression that converts the UUID, JSON, date, timestamp, and time values in `expr` to strings.
 
     `dtype` is the column's Arrow type and `pl_dtype` is its type in Polars. Polars reads UUID and JSON values as
     `Binary`, or as an `Extension` type when the file includes Arrow schema metadata (e.g. files written by pyarrow).
-    Dates (`datetime.date`) are read as `Date` and become ISO 8601 strings (e.g. `2026-01-01`).
+    Dates (`datetime.date`) are read as `Date` and become ISO 8601 strings (e.g. `2026-01-01`). Timestamps
+    (`datetime.datetime`) and times (`datetime.time`) become ISO 8601 strings too, with fractional seconds only when
+    they're non-zero and a UTC offset only when the timestamp has a time zone.
     """
     if isinstance(pl_dtype, pl.BaseExtension) and (_is_uuid_type(dtype) or _is_json_type(dtype)):
         expr = expr.ext.storage()
@@ -148,6 +161,11 @@ def _to_string_expr(expr: pl.Expr, dtype: pa.DataType, pl_dtype: pl.DataType) ->
         return expr.cast(pl.String)
     if _is_date_type(dtype):
         return expr.dt.strftime('%Y-%m-%d')
+    if _is_timestamp_type(dtype):
+        fmt = '%Y-%m-%dT%H:%M:%S%.f%:z' if dtype.tz else '%Y-%m-%dT%H:%M:%S%.f'
+        return expr.dt.strftime(fmt)
+    if _is_time_type(dtype):
+        return expr.dt.strftime('%H:%M:%S%.f')
     if pa.types.is_struct(dtype):
         pl_fields = {f.name: f.dtype for f in pl_dtype.fields}
         fields = []
