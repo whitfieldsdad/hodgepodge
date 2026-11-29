@@ -1,6 +1,6 @@
 import gzip
 import json
-from typing import Optional
+from typing import Optional, TextIO
 
 import polars as pl
 import pyarrow as pa
@@ -19,9 +19,11 @@ def read_dataframe(path: str, file_type: Optional[str] = None) -> pl.DataFrame:
     If no file type or compression type is specified it will be inferred from the file extension.
     """
     if not file_type:
-        file_type, _ = hodgepodge.files.get_file_and_compression_type_from_path(path)
+        file_type, compression_type = hodgepodge.files.get_file_and_compression_type_from_path(path)
         if not file_type:
             raise ValueError(f'Could not infer file type from path: {path}')
+    else:
+        compression_type = None
 
     if file_type == CSV:
         df = pl.read_csv(path)
@@ -33,7 +35,12 @@ def read_dataframe(path: str, file_type: Optional[str] = None) -> pl.DataFrame:
         df = pl.read_parquet(path)
         df = convert_parquet_logical_types_to_strings(df, pq.read_schema(path))
     elif file_type == YAML:
-        data = yaml.safe_load(open(path))
+        with _open_text_file(path, 'r', compression_type) as f:
+            data = yaml.safe_load(f)
+
+        # YAML parses unquoted dates and timestamps into `datetime` objects, so convert them to strings like the other
+        # file types
+        data = json.loads(json.dumps(data, cls=JSONEncoder))
         df = pl.DataFrame(data)
     else:
         raise ValueError(f'Unsupported file type {file_type} (path: {path})')
@@ -72,12 +79,20 @@ def write_dataframe(
         df.write_ndjson(path, compression=compression_type)
     elif file_type == PARQUET:
         df.write_parquet(path, compression=compression_type)
-    elif file_type == YAML:
+    elif file_type == YAML and compression_type in (None, GZIP):
         rows = df.to_dicts()
-        with open(path, 'w') as f:
+        with _open_text_file(path, 'w', compression_type) as f:
             yaml.dump(rows, f)
     else:
         raise ValueError(f'Unsupported file and compression type combo (file type: {file_type}, compression type: {compression_type}, path: {path})')
+
+
+def _open_text_file(path: str, mode: str, compression_type: Optional[str] = None) -> TextIO:
+    if compression_type == GZIP:
+        return gzip.open(path, mode + 't', encoding='utf-8')
+    elif compression_type is None:
+        return open(path, mode, encoding='utf-8')
+    raise ValueError(f'Unsupported compression type {compression_type} (path: {path})')
 
 
 def convert_parquet_logical_types_to_strings(df: pl.DataFrame, schema: pa.Schema) -> pl.DataFrame:
@@ -86,8 +101,8 @@ def convert_parquet_logical_types_to_strings(df: pl.DataFrame, schema: pa.Schema
 
     Parquet stores UUID and JSON values as binary values with a logical type annotation, and DuckDB writes `UUID` and
     `JSON` columns this way. Polars has neither type, so it returns `bytes`. Polars reads dates, timestamps, and times as
-    `datetime` objects, which aren't JSON-serializable. The Arrow schema of the file says which columns (including fields
-    nested in structs and lists) have these types:
+    `datetime` objects, which aren't JSON-serializable. The Arrow schema of the file says which columns (including values
+    nested in structs, lists, and maps) have these types:
 
     - UUIDs become canonical UUID strings (e.g. `134c704f-9b21-4f2e-91b3-4a467353bcc0`)
     - JSON values become JSON text (e.g. `{"engine": "Vulnogram 0.1.0-dev"}`)
@@ -127,14 +142,20 @@ def _is_time_type(dtype: pa.DataType) -> bool:
     return pa.types.is_time(dtype)
 
 
+def _is_list_type(dtype: pa.DataType) -> bool:
+    return pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype)
+
+
 def _needs_conversion(dtype: pa.DataType) -> bool:
     if _is_uuid_type(dtype) or _is_json_type(dtype) or _is_date_type(dtype) or _is_timestamp_type(dtype) or \
             _is_time_type(dtype):
         return True
     if pa.types.is_struct(dtype):
         return any(_needs_conversion(dtype.field(i).type) for i in range(dtype.num_fields))
-    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+    if _is_list_type(dtype):
         return _needs_conversion(dtype.value_type)
+    if pa.types.is_map(dtype):
+        return _needs_conversion(dtype.key_type) or _needs_conversion(dtype.item_type)
     return False
 
 
@@ -177,8 +198,16 @@ def _to_string_expr(expr: pl.Expr, dtype: pa.DataType, pl_dtype: pl.DataType) ->
             fields.append(field_expr.alias(child.name))
         # Rebuilding a struct turns null structs into structs of nulls, so carry the nulls over
         return pl.when(expr.is_null()).then(None).otherwise(pl.struct(fields))
-    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
-        return expr.list.eval(_to_string_expr(pl.element(), dtype.value_type, pl_dtype.inner))
+    if _is_list_type(dtype):
+        # Polars reads fixed-size lists as `Array` (or as `List` when the file has no Arrow schema metadata)
+        element_expr = _to_string_expr(pl.element(), dtype.value_type, pl_dtype.inner)
+        return expr.arr.eval(element_expr) if isinstance(pl_dtype, pl.Array) else expr.list.eval(element_expr)
+    if pa.types.is_map(dtype):
+        # Convert the map's entries (a list of key-value structs), then rebuild the map
+        entry_type = pa.struct([pa.field('key', dtype.key_type), pa.field('value', dtype.item_type)])
+        entry_pl_dtype = pl.Struct({'key': pl_dtype.key, 'value': pl_dtype.value})
+        entries = expr.map.entries().list.eval(_to_string_expr(pl.element(), entry_type, entry_pl_dtype))
+        return entries.list.to_map()
     return expr
 
 

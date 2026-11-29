@@ -1,15 +1,20 @@
-import collections
 import copy
 from dataclasses import dataclass
+import gzip
 import json
 import os
 import subprocess
 import tempfile
 from typing import Any, Iterable, Iterator, Optional, Set, Union
-from hodgepodge import files, strings
+import concurrent.futures
+import hodgepodge.dataframes
 import networkx as nx
 import genson
 import logging
+import yaml
+
+from hodgepodge.json_encoder import JSONEncoder
+
 
 DEFAULT_DOT_INDENT = 4
 
@@ -18,96 +23,214 @@ logger = logging.getLogger(__name__)
 
 def get_keys_from_files(paths: Union[str, Iterable[str]]) -> Set[str]:
     """
-    Extract all keys from the JSON schemas generated from the documents in the specified files.
+    Extract all unique keys from the JSON schemas generated from the documents 
+    stored in the specified files.
+
+    The following input file formats and extensions are supported:
+
+    - JSON (.json, .json.gz)
+    - JSON Lines (JSONL) (.jsonl, .jsonl.gz)
+    - YAML (.yaml, .yml, .yaml.gz, .yml.gz)
+    - Parquet (.parquet)
+    - CSV (.csv, .csv.gz)
     """
     if isinstance(paths, str):
         paths = [paths]
     
-    docs = files.read_documents_from_files(paths)
-    schema = get_json_schema_from_dicts(docs)
+    schema = get_json_schema_from_files(paths)
     return set(get_keys_from_json_schema(schema))
 
 
-def get_json_schema_from_dict(doc: dict, ignored_properties: Optional[Iterable[str]] = None) -> dict:
+def get_keys_from_json_schema(schema: dict[str, Any]) -> Iterator[str]:
     """
-    Generate a JSON schema from the provided dictionary.
+    Extract property paths from a JSON Schema, including nested objects, 
+    arrays, and  `anyOf` branches.
+
+    Array properties use `[]` notation (e.g. `users[].profile.name`).
+    
+    A property that is an array in some documents and another type in others 
+    (e.g. `{"anyOf": [{"type": "string"}, {"type": "array"}]}`) 
+    has a key for each form (e.g. `credit` and `credit[]`).
     """
-    return get_json_schema_from_dicts([doc], ignored_properties=ignored_properties)
+    keys: set[str] = set()
+
+    def walk(node: dict[str, Any], parent_keys: list[str]) -> None:
+        # Values that can be one of several types (e.g. an object or null)
+        for branch in node.get("anyOf", []):
+            if isinstance(branch, dict):
+                walk(branch, parent_keys)
+
+        for key, value in node.get("properties", {}).items():
+            branches = [(branch, _get_json_schema_node_types(branch)) for branch in _get_json_schema_node_branches(value)]
+
+            # Nullable values (e.g. an array or null) only get keys for their non-null forms (e.g. `tags[]`)
+            nullable = any(types - {'null'} for _, types in branches)
+            for branch, types in branches:
+                if nullable:
+                    if types == {'null'}:
+                        continue
+                    types = types - {'null'}
+
+                # Keys with array values (e.g. arrays of integers, arrays of objects)
+                if 'array' in types:
+                    path = parent_keys + [f"{key}[]"]
+                    keys.add(".".join(path))
+
+                    items = branch.get("items", {})
+                    if isinstance(items, dict):
+                        walk(items, path)
+
+                # Keys with object values (e.g. objects representing files, processes, users, etc.) and scalar values
+                # (i.e. strings, booleans, integers, etc.)
+                if types != {'array'}:
+                    path = parent_keys + [key]
+                    keys.add(".".join(path))
+                    if 'object' in types:
+                        walk(branch, path)
+
+    walk(schema, [])
+    return iter(sorted(keys))
 
 
-def get_json_schema_from_dicts(docs: Iterable[dict], ignored_properties: Optional[Iterable[str]] = None) -> dict:
+def _get_json_schema_node_branches(node: dict) -> list[dict]:
     """
-    Generate a JSON schema from the provided iterable of dictionaries.
+    Get the alternatives for a value in a JSON schema (e.g. `{"anyOf": [{"type": "null"}, {"type": "object"}]}`).
+    """
+    return [branch for branch in node['anyOf'] if isinstance(branch, dict)] if 'anyOf' in node else [node]
+
+
+def _get_json_schema_node_types(node: dict) -> Set[str]:
+    """
+    Get the types of a value in a JSON schema (e.g. `{"type": ["object", "null"]}`).
+    """
+    types = node.get('type', [])
+    return {types} if isinstance(types, str) else set(types)
+
+
+def get_json_schema(o: Any, json_encoder_cls: type = JSONEncoder) -> dict:
+    """
+    Generate a JSON schema from a JSON serializable object (e.g. a dictionary, dataclass, or scalar)
     """
     builder = genson.SchemaBuilder()
-    for doc in docs:
-        builder.add_object(doc)
-    
+    data = json.loads(json.dumps(o, cls=json_encoder_cls))
+    builder.add_object(data)
+    return builder.to_schema()
+
+
+def get_json_schema_from_objects(objects: Iterable[Any]) -> dict:
+    """
+    Generate a JSON schema that describes each of the provided objects 
+    (e.g. a list of dictionaries).
+
+    Only JSON types are supported 
+    (e.g. dates and timestamps must be converted to strings first).
+    """
+    builder = genson.SchemaBuilder()
+    for o in objects:
+        builder.add_object(o)
     schema = builder.to_schema()
-
-    if ignored_properties:
-        schema = _drop_ignored_properties_from_json_schema(schema, ignored_properties)
-    
     return schema
 
 
-def _drop_ignored_properties_from_json_schema(schema: dict, ignored_properties: Iterable[str]) -> dict:
+def get_json_schema_from_files(
+        paths: Union[str, Iterable[str]],
+        max_workers: Optional[int] = None) -> dict:
     """
-    Drop the specified ignored properties from the provided JSON schema.
-    """
-    ignored_properties = set(ignored_properties)
-    keys = get_keys_from_json_schema(schema)
+    Generate a JSON schema using data from multiple files.
 
-    for key in keys:
-        if key in ignored_properties:
-            parts = key.split('.')
-            parent = schema
-            for part in parts[:-1]:
-                if part.endswith('[]'):
-                    part = part[:-2]
-                    parent = parent['properties'][part]['items']
-                else:
-                    parent = parent['properties'][part]
-            del parent['properties'][parts[-1].rstrip('[]')]
+    The following input file formats and extensions are supported:
 
-    return schema
-
-
-def get_json_schema_from_files(paths: Union[str, Iterable[str]], ignored_properties: Optional[Iterable[str]] = None) -> dict:
-    """
-    Generate a JSON schema from the documents in the specified input files.
-
-    The input files can be in any of the following formats:
-
-    - JSON
-    - JSON Lines (JSONL)
-    - YAML
-    - Parquet
-    - CSV
-
-    If a list of ignored properties is provided, they will not be included in the generated JSON schema.
+    - JSON (.json, .json.gz)
+    - JSON Lines (JSONL) (.jsonl, .jsonl.gz)
+    - YAML (.yaml, .yml, .yaml.gz, .yml.gz)
+    - Parquet (.parquet)
+    - CSV (.csv, .csv.gz)
     """
     if isinstance(paths, str):
         paths = [paths]
 
-    docs = files.read_documents_from_files(paths)
-    schema = get_json_schema_from_dicts(docs, ignored_properties=ignored_properties)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        schemas = list(executor.map(get_json_schema_from_file, paths))
+
+    schema = merge_json_schemas(schemas)
     return schema
 
 
-def get_json_schema_from_file(path: str, ignored_properties: Optional[Iterable[str]] = None) -> dict:
+def get_json_schema_from_file(path: str) -> dict:
     """
-    Generate a JSON schema from the documents in the specified file.
+    Generate a JSON schema from the documents in the specified input file.
 
-    The file can be in any of the following formats:
+    The following input file formats and extensions are supported:
 
-    - JSON
-    - JSON Lines (JSONL)
-    - YAML
-    - Parquet
-    - CSV
+    - JSON (.json, .json.gz)
+    - JSON Lines (JSONL) (.jsonl, .jsonl.gz)
+    - YAML (.yaml, .yml, .yaml.gz, .yml.gz)
+    - Parquet (.parquet)
+    - CSV (.csv, .csv.gz)
+
+    JSON and YAML files can contain either a list of documents or a single document.
     """
-    return get_json_schema_from_files([path], ignored_properties=ignored_properties)
+    docs = read_documents_from_file(path)
+    return get_json_schema_from_objects(docs)
+
+
+def read_documents_from_file(path: str) -> list:
+    if path.endswith(('.json', '.json.gz')):
+        data = _read_json_file(path)
+    elif path.endswith(('.jsonl', '.jsonl.gz')):
+        return _read_jsonl_file(path)
+    elif path.endswith(('.yaml', '.yml', '.yaml.gz', '.yml.gz')):
+        data = _read_yaml_file(path)
+    elif path.endswith(('.parquet', '.csv', '.csv.gz')):
+        return hodgepodge.dataframes.read_dataframe(path).to_dicts()
+    else:
+        raise ValueError(f'Unsupported file type (path: {path})')
+
+    return data if isinstance(data, list) else [data]
+
+
+def _open_text_file_for_reading(path: str, encoding: str = 'utf-8'):
+    if path.endswith('.gz'):
+        return gzip.open(path, 'rt', encoding=encoding)
+    return open(path, 'r', encoding=encoding)
+
+
+def _open_text_file_for_writing(path: str, encoding: str = 'utf-8'):
+    if path.endswith('.gz'):
+        return gzip.open(path, 'wt', encoding=encoding)
+    return open(path, 'w', encoding=encoding)
+
+
+def _read_json_file(path: str) -> Any:
+    with _open_text_file_for_reading(path) as f:
+        return json.load(f)
+
+
+def _read_jsonl_file(path: str) -> list:
+    with _open_text_file_for_reading(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def _read_yaml_file(path: str) -> Any:
+    with _open_text_file_for_reading(path) as f:
+        data = yaml.safe_load(f)
+
+    # YAML parses unquoted dates and timestamps into `datetime` objects (which aren't valid JSON types)
+    return json.loads(json.dumps(data, cls=JSONEncoder))
+
+
+def to_json_file(
+        o: Any, 
+        path: str,
+        encoding: str = 'utf-8',
+        json_encoder_cls: type[JSONEncoder] = JSONEncoder, 
+        indent: Optional[int] = None):
+    """
+    Save the provided object to a JSON file while automatically serializing the 
+    object using the specified JSON encoder class.
+    """
+    with _open_text_file_for_writing(path, encoding=encoding) as f:
+        json.dump(o, f, cls=json_encoder_cls, indent=indent)
 
 
 def merge_json_schemas(schemas: Iterable[dict]) -> dict:
@@ -127,9 +250,10 @@ def merge_json_schemas(schemas: Iterable[dict]) -> dict:
     return builder.to_schema()
 
 
+# TODO: improve documentation
 def json_schema_to_nx_digraph(schema: dict) -> nx.DiGraph:
     """
-    Convert a JSON schema into a NetworkX directed graph (DiGraph).
+    Generate a directed acyclic graph from the provided JSON schema.
     """
     keys = sorted(get_keys_from_json_schema(schema))
     
@@ -148,50 +272,6 @@ def json_schema_to_nx_digraph(schema: dict) -> nx.DiGraph:
     return g
 
 
-def get_keys_from_json_schema(schema: dict[str, Any]) -> Iterator[str]:
-    """
-    Extract property paths from a JSON Schema, including nested objects, arrays,
-    and `anyOf` branches.
-
-    Array properties use `[]` notation, e.g. `users[].profile.name`.
-    """
-    keys: set[str] = set()
-
-    def walk(node: dict[str, Any], parent_keys: Optional[list[str]] = None) -> None:
-        parent_keys = parent_keys or []
-
-        # Keys where the value can be one of several types
-        for branch in node.get("anyOf", []):
-            if isinstance(branch, dict):
-                walk(branch, parent_keys)
-
-        for key, value in node.get("properties", {}).items():
-            value_type = value.get("type")
-
-            # Keys with object values (e.g. objects representing files, processes, users, etc.)
-            if value_type == 'object':
-                path = parent_keys + [key]
-                keys.add(".".join(path))
-                walk(value, path)
-
-            # Keys with array values (e.g. arrays of integers, arrays of objects)
-            elif value_type == 'array':
-                path = parent_keys + [f"{key}[]"]
-                keys.add(".".join(path))
-
-                items = value.get("items", {})
-                if isinstance(items, dict):
-                    walk(items, path)
-
-            # Keys with scalar values (i.e. strings, booleans, integers, etc.)
-            else:
-                path = parent_keys + [key]
-                keys.add(".".join(path))
-
-    walk(schema)
-    return iter(sorted(keys))
-
-
 @dataclass(frozen=True)
 class JSONSchemaGraphConfig:
     """
@@ -201,8 +281,7 @@ class JSONSchemaGraphConfig:
     horizontal_spacing: float = 0.25
 
 
-# TODO: make node colour customizable
-# TODO: make edge colour customizable
+# TODO: add support for customizing node color, edge color
 # TODO: add edge weight colouring (e.g. to show how often a key was present)
 def json_schema_to_dot(
         schema: dict, 
@@ -242,14 +321,6 @@ def json_schema_to_dot(
     return "\n".join(lines)
 
 
-def to_json_file(o: dict, output_file: str):
-    """
-    Save the provided JSON schema as a JSON file.
-    """
-    with open(output_file, 'w') as f:
-        json.dump(o, f, indent=2)
-
-
 def json_schema_to_dot_file(schema: dict, output_file: str, indent: int = DEFAULT_DOT_INDENT):
     """
     Save the provided JSON schema as a Graphviz DOT file.
@@ -277,14 +348,17 @@ def json_schema_to_image_file(schema: dict, output_file: str, indent: int = DEFA
     with tempfile.NamedTemporaryFile() as fp:
         fp.write(dot.encode())
         fp.flush()
-        subprocess.run(['dot', f'-T{output_format}', '-Gdpi=300', fp.name, '-o', output_file])
+        subprocess.run(['dot', f'-T{output_format}', '-Gdpi=300', fp.name, '-o', output_file], check=True)
 
 
 def json_schema_to_image(schema: dict, output_format: str, indent: int = DEFAULT_DOT_INDENT) -> bytes:
     """
     Convert the provided JSON schema into an image in the specified format and return it as bytes.
-    
-    Supported output formats:
+
+    Supported output formats: 
+
+    - PNG
+    - SVG
     """
     if output_format not in ['png', 'svg']:
         raise ValueError(f"Unsupported output format: {output_format}")
@@ -293,5 +367,21 @@ def json_schema_to_image(schema: dict, output_format: str, indent: int = DEFAULT
     with tempfile.NamedTemporaryFile() as fp:
         fp.write(dot.encode())
         fp.flush()
-        p = subprocess.run(['dot', f'-T{output_format}', '-Gdpi=300', fp.name], capture_output=True)
+        p = subprocess.run(['dot', f'-T{output_format}', '-Gdpi=300', fp.name], capture_output=True, check=True)
         return p.stdout
+
+
+def json_schema_file_to_dot_file(input_file: str, output_file: str, indent: int = DEFAULT_DOT_INDENT):
+    """
+    Convert a JSON schema file into a Graphviz DOT file.
+    """
+    schema = _read_json_file(input_file)
+    json_schema_to_dot_file(schema, output_file, indent=indent)
+
+
+def json_schema_file_to_image_file(input_file: str, output_file: str, indent: int = DEFAULT_DOT_INDENT):
+    """
+    Convert a JSON schema file into an image file (PNG or SVG).
+    """
+    schema = _read_json_file(input_file)
+    json_schema_to_image_file(schema, output_file, indent=indent)

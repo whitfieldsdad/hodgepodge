@@ -8,10 +8,9 @@ import tempfile
 class HashingTests(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.test_file_path = tempfile.NamedTemporaryFile(delete=False).name
-        with open(cls.test_file_path, 'wb') as f:
+        with tempfile.NamedTemporaryFile(delete=False) as f:
             f.write(b"Hello, world!")
-            f.flush()
+            cls.test_file_path = f.name
     
     @classmethod
     def tearDownClass(cls):

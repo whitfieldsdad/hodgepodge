@@ -17,7 +17,7 @@ DEFAULT_REVOCATION_KEYS = [
 ]
 
 DEFAULT_DEPRECATION_KEYS = [
-    'x-mitre-deprecated'
+    'x_mitre_deprecated'
 ]
 
 def expand_bundle_file(
@@ -37,6 +37,8 @@ def expand_bundle_file(
     - For each object type:
         - Generating a STIX 2 bundle file containing all objects of that type (e.g. attack-pattern/stix2-bundle.json)
         - Generating a STIX 2 bundle file for each individual object (e.g. attack-pattern/attack-pattern--1234.json)
+
+    Returns the filtered set of STIX 2 objects.
     """
     objects = list(read_objects(
         path=input_file,
@@ -49,12 +51,8 @@ def expand_bundle_file(
     # Create the output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)
 
-    # Copy the input file to the output directory
-    output_file_path = os.path.join(output_dir, DEFAULT_STIX_BUNDLE_FILENAME)
-    with open(output_file_path, 'w') as fp:
-        for o in objects:
-            json.dump(o, fp, indent=JSON_INDENT)
-            fp.write('\n')
+    # Write the filtered set of objects to the output directory as a single STIX 2 bundle
+    new_bundle_file(os.path.join(output_dir, DEFAULT_STIX_BUNDLE_FILENAME), objects)
 
     # Group objects by type
     objects_by_type = collections.defaultdict(list)
@@ -62,23 +60,23 @@ def expand_bundle_file(
         t = o['type']
         objects_by_type[t].append(o)
     
-    for t, objects in objects_by_type.items():
+    for t, objects_of_type in objects_by_type.items():
         object_dir = os.path.join(output_dir, t)
         os.makedirs(object_dir, exist_ok=True)
 
         # Generate one STIX 2 bundle per object type
         output_path = os.path.join(object_dir, DEFAULT_STIX_BUNDLE_FILENAME)
-        with open(output_path, 'w') as fp:
-            bundle = new_bundle(objects)
-            json.dump(bundle, fp, indent=JSON_INDENT)
+        new_bundle_file(output_path, objects_of_type)
 
         # Generate one STIX 2 bundle per object
-        for o in objects:
+        for o in objects_of_type:
             object_id = o['id']
             output_path = os.path.join(object_dir, f'{object_id}.json')
             with open(output_path, 'w') as fp:
                 bundle = new_bundle([o])
                 json.dump(bundle, fp, indent=JSON_INDENT)
+
+    return objects
 
 
 def new_bundle_file(path: str, objects: List[dict]):
@@ -91,7 +89,7 @@ def new_bundle(objects: List[dict]) -> dict:
     return {
         'id': f'bundle--{uuid.uuid4()}',
         'type': 'bundle',
-        'objects': sorted(objects, key=lambda o: (o['type'], o.get('name')))
+        'objects': sorted(objects, key=lambda o: (o['type'], o.get('name') or '', o['id']))
     }
 
 
