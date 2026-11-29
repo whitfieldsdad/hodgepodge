@@ -1,3 +1,4 @@
+from hodgepodge.dataframes import DEFAULT_BATCH_SIZE
 from dataclasses import dataclass
 import gzip
 import json
@@ -119,7 +120,7 @@ def get_json_schema(o: Any, json_encoder_cls: type = JSONEncoder) -> dict:
 
 
 # TODO
-def get_json_schema_from_file(path: str, batch_size: int = hodgepodge.dataframes.DEFAULT_BATCH_SIZE) -> dict:
+def get_json_schema_from_file(path: str, batch_size: int = DEFAULT_BATCH_SIZE) -> dict:
     """
     Generate a JSON schema from the documents in the specified input file.
 
@@ -137,21 +138,28 @@ def get_json_schema_from_file(path: str, batch_size: int = hodgepodge.dataframes
     files can be larger than memory. JSON and YAML files are read into memory all at once.
     """
     if path.endswith(('.parquet', '.csv', '.csv.gz')):
-        return get_json_schema_from_dataframes(hodgepodge.dataframes.iter_dataframe_partitions(path, batch_size=batch_size))
+        schema = get_json_schema_from_dataframes(hodgepodge.dataframes.iter_dataframe_partitions(path, batch_size=batch_size))
+    
     elif path.endswith(('.jsonl', '.jsonl.gz')):
         schemas = []
-        hodgepodge.iterators.iter_pairwise
-
-
-
+        rows = _iter_jsonl_file(path)
+        schemas = [
+            get_json_schema_from_objects(c) for c in hodgepodge.iterators.iter_chunks(rows, batch_size)
+        ]
+        schema = merge_json_schemas(schemas)
+        
     elif path.endswith(('.json', '.json.gz')):
         data = _read_json_file(path)
+        schema = get_json_schema_from_objects(data if isinstance(data, list) else [data])
+    
     elif path.endswith(('.yaml', '.yml', '.yaml.gz', '.yml.gz')):
         data = _read_yaml_file(path)
+        schema = get_json_schema_from_objects(data if isinstance(data, list) else [data])
+    
     else:
         raise ValueError(f'Unsupported file type (path: {path})')
 
-    return get_json_schema_from_objects(data if isinstance(data, list) else [data])
+    return schema
 
 
 def get_json_schema_from_objects(objects: Iterable[Any]) -> dict:
