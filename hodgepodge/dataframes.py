@@ -1,6 +1,6 @@
 import gzip
 import json
-from typing import Optional, TextIO
+from typing import Iterator, Optional, TextIO
 
 import polars as pl
 import pyarrow as pa
@@ -10,6 +10,38 @@ import yaml
 from hodgepodge.json_encoder import JSONEncoder
 from hodgepodge.constants import CSV, JSON, JSONL, PARQUET, GZIP, YAML, FILE_EXTENSIONS_TO_FILE_TYPES
 import hodgepodge.files
+
+DEFAULT_BATCH_SIZE = 1_000_000
+
+
+def iter_dataframe_partitions(
+        path: str,
+        file_type: Optional[str] = None,
+        batch_size: int = DEFAULT_BATCH_SIZE) -> Iterator[pl.DataFrame]:
+    """
+    Read a Parquet, CSV, or JSONL file as a series of dataframes with up to `batch_size` rows each.
+
+    Unlike `read_dataframe`, the whole file is never loaded into memory at once, so this works with files that are larger
+    than memory. Each dataframe is the same as the matching rows of the dataframe returned by `read_dataframe` (e.g.
+    Parquet dates and timestamps are converted to strings).
+
+    If no file type is specified it will be inferred from the file extension.
+    """
+    if not file_type:
+        file_type, _ = hodgepodge.files.get_file_and_compression_type_from_path(path)
+        if not file_type:
+            raise ValueError(f'Could not infer file type from path: {path}')
+
+    if file_type == PARQUET:
+        arrow_schema = pq.read_schema(path)
+        for df in pl.scan_parquet(path).collect_batches(chunk_size=batch_size):
+            yield convert_parquet_logical_types_to_strings(df, arrow_schema)
+    elif file_type == CSV:
+        yield from pl.scan_csv(path).collect_batches(chunk_size=batch_size)
+    elif file_type == JSONL:
+        yield from pl.scan_ndjson(path).collect_batches(chunk_size=batch_size)
+    else:
+        raise ValueError(f'Unsupported file type {file_type} (path: {path})')
 
 
 def read_dataframe(path: str, file_type: Optional[str] = None) -> pl.DataFrame:

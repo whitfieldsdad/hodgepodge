@@ -1,14 +1,15 @@
-import copy
 from dataclasses import dataclass
 import gzip
 import json
 import os
 import subprocess
 import tempfile
-from typing import Any, Iterable, Iterator, Optional, Set, Union
-import concurrent.futures
 import hodgepodge.dataframes
+import hodgepodge.iterators
+from typing import Any, Iterable, Iterator, Optional, Set, Union
 import networkx as nx
+import polars as pl
+import concurrent.futures
 import genson
 import logging
 import yaml
@@ -117,19 +118,114 @@ def get_json_schema(o: Any, json_encoder_cls: type = JSONEncoder) -> dict:
     return builder.to_schema()
 
 
+# TODO
+def get_json_schema_from_file(path: str, batch_size: int = hodgepodge.dataframes.DEFAULT_BATCH_SIZE) -> dict:
+    """
+    Generate a JSON schema from the documents in the specified input file.
+
+    The following input file formats and extensions are supported:
+
+    - JSON (.json, .json.gz)
+    - JSON Lines (JSONL) (.jsonl, .jsonl.gz)
+    - YAML (.yaml, .yml, .yaml.gz, .yml.gz)
+    - Parquet (.parquet)
+    - CSV (.csv, .csv.gz)
+
+    JSON and YAML files can contain either a list of documents or a single document.
+
+    Parquet and CSV files are read `batch_size` rows at a time, and JSONL files are read one line at a time, so these
+    files can be larger than memory. JSON and YAML files are read into memory all at once.
+    """
+    if path.endswith(('.parquet', '.csv', '.csv.gz')):
+        return get_json_schema_from_dataframes(hodgepodge.dataframes.iter_dataframe_partitions(path, batch_size=batch_size))
+    elif path.endswith(('.jsonl', '.jsonl.gz')):
+        schemas = []
+        hodgepodge.iterators.iter_pairwise
+
+
+
+    elif path.endswith(('.json', '.json.gz')):
+        data = _read_json_file(path)
+    elif path.endswith(('.yaml', '.yml', '.yaml.gz', '.yml.gz')):
+        data = _read_yaml_file(path)
+    else:
+        raise ValueError(f'Unsupported file type (path: {path})')
+
+    return get_json_schema_from_objects(data if isinstance(data, list) else [data])
+
+
 def get_json_schema_from_objects(objects: Iterable[Any]) -> dict:
     """
-    Generate a JSON schema that describes each of the provided objects 
+    Generate a JSON schema that describes each of the provided objects
     (e.g. a list of dictionaries).
 
-    Only JSON types are supported 
+    Only JSON types are supported
     (e.g. dates and timestamps must be converted to strings first).
     """
     builder = genson.SchemaBuilder()
     for o in objects:
         builder.add_object(o)
-    schema = builder.to_schema()
-    return schema
+    return builder.to_schema()
+
+
+def get_json_schema_from_dataframes(dfs: Iterable[pl.DataFrame]) -> dict:
+    """
+    Generate a JSON schema that describes each row of the provided dataframes (e.g. batches of rows from a file).
+    """
+    builder = genson.SchemaBuilder()
+    for df in dfs:
+        builder.add_schema(get_json_schema_from_dataframe(df))
+    return builder.to_schema()
+
+
+def get_json_schema_from_dataframe(df: pl.DataFrame) -> dict:
+    """
+    Generate a JSON schema that describes each row of the provided dataframe.
+
+    The result is the same as `get_json_schema_from_objects(df.to_dicts())`, but rows aren't converted into
+    dictionaries. Every row has the same keys, so each column's schema is generated separately. A column of scalars
+    (e.g. strings or numbers) has the same JSON type in every row, so its schema only depends on its dtype and whether it
+    has nulls. Only columns with nested values (e.g. structs or lists) are read value by value.
+    """
+    builder = genson.SchemaBuilder()
+    if df.height == 0:
+        return builder.to_schema()
+
+    properties = {series.name: _get_json_schema_from_series(series) for series in df.iter_columns()}
+    builder.add_schema({'type': 'object', 'properties': properties, 'required': df.columns})
+    return builder.to_schema()
+
+
+def _get_json_schema_from_series(series: pl.Series) -> dict:
+    builder = genson.SchemaBuilder(schema_uri=None)
+    json_type = _get_scalar_json_type(series.dtype)
+    if json_type is None:
+        for value in series.to_list():
+            builder.add_object(value)
+        return builder.to_schema()
+
+    null_count = series.null_count()
+    if null_count < series.len():
+        builder.add_schema({'type': json_type})
+    if null_count > 0:
+        builder.add_schema({'type': 'null'})
+    return builder.to_schema()
+
+
+def _get_scalar_json_type(dtype: pl.DataType) -> Optional[str]:
+    """
+    Get the JSON type of every non-null value in a column of the specified dtype, or `None` if values of the dtype can
+    have different JSON types (e.g. structs, lists) or aren't JSON types (e.g. dates, decimals).
+    """
+    if dtype in (pl.String, pl.Categorical, pl.Enum):
+        return 'string'
+    if dtype == pl.Boolean:
+        return 'boolean'
+    if dtype.is_integer():
+        return 'integer'
+    if dtype.is_float():
+        return 'number'
+    return None
 
 
 def get_json_schema_from_files(
@@ -156,39 +252,6 @@ def get_json_schema_from_files(
     return schema
 
 
-def get_json_schema_from_file(path: str) -> dict:
-    """
-    Generate a JSON schema from the documents in the specified input file.
-
-    The following input file formats and extensions are supported:
-
-    - JSON (.json, .json.gz)
-    - JSON Lines (JSONL) (.jsonl, .jsonl.gz)
-    - YAML (.yaml, .yml, .yaml.gz, .yml.gz)
-    - Parquet (.parquet)
-    - CSV (.csv, .csv.gz)
-
-    JSON and YAML files can contain either a list of documents or a single document.
-    """
-    docs = read_documents_from_file(path)
-    return get_json_schema_from_objects(docs)
-
-
-def read_documents_from_file(path: str) -> list:
-    if path.endswith(('.json', '.json.gz')):
-        data = _read_json_file(path)
-    elif path.endswith(('.jsonl', '.jsonl.gz')):
-        return _read_jsonl_file(path)
-    elif path.endswith(('.yaml', '.yml', '.yaml.gz', '.yml.gz')):
-        data = _read_yaml_file(path)
-    elif path.endswith(('.parquet', '.csv', '.csv.gz')):
-        return hodgepodge.dataframes.read_dataframe(path).to_dicts()
-    else:
-        raise ValueError(f'Unsupported file type (path: {path})')
-
-    return data if isinstance(data, list) else [data]
-
-
 def _open_text_file_for_reading(path: str, encoding: str = 'utf-8'):
     if path.endswith('.gz'):
         return gzip.open(path, 'rt', encoding=encoding)
@@ -206,9 +269,11 @@ def _read_json_file(path: str) -> Any:
         return json.load(f)
 
 
-def _read_jsonl_file(path: str) -> list:
+def _iter_jsonl_file(path: str) -> Iterator[Any]:
     with _open_text_file_for_reading(path) as f:
-        return [json.loads(line) for line in f if line.strip()]
+        for line in f:
+            if line.strip():
+                yield json.loads(line)
 
 
 def _read_yaml_file(path: str) -> Any:
