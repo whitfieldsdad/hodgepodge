@@ -29,6 +29,9 @@ class SheetConfig:
 @dataclass(frozen=True)
 class WorkbookConfig:
     sheets: list[SheetConfig]
+    trim_to_fit: bool = False
+    trim_direction: str = "up" # Most recent records first
+    drop_empty_columns: bool = False
 
 
 def read_workbook_config(path: str | Path) -> WorkbookConfig:
@@ -57,18 +60,32 @@ def build_workbook(config: WorkbookConfig, output_path: str | Path) -> dict[str,
 
         _validate_sheet_name(sheet.name, seen_names)
         df = _transform_dataframe(_load_sheet_dataframe(sheet), sheet)
-
+    
+        # Check if the number of rows exceeds Excel's limit
         if df.height > MAX_EXCEL_ROWS:
-            raise ValueError(
-                f"Sheet {sheet.name!r} has {df.height:,} rows; "
-                f"Excel allows at most {MAX_EXCEL_ROWS:,} rows per worksheet."
-            )
+            if config.trim_to_fit:
+                if config.trim_direction == "up":
+                    df = df.head(MAX_EXCEL_ROWS)
+                elif config.trim_direction == "down":
+                    df = df.tail(MAX_EXCEL_ROWS)
+                else:
+                    raise ValueError(f"Invalid trim direction: {config.trim_direction}")
+            else:
+                raise ValueError(
+                    f"Sheet {sheet.name!r} has {df.height:,} rows; "
+                    f"Excel allows at most {MAX_EXCEL_ROWS:,} rows per worksheet."
+                )
 
+        # Check if the number of columns exceeds Excel's limit
         if df.width > MAX_EXCEL_COLUMNS:
             raise ValueError(
                 f"Sheet {sheet.name!r} has {df.width:,} columns; "
                 f"Excel allows at most {MAX_EXCEL_COLUMNS:,} columns per worksheet."
             )
+
+        # Optionally drop empty columns
+        if config.drop_empty_columns:
+            df = df.drop_nulls(subset=df.columns)
 
         sheets.append((sheet.name, df))
 
