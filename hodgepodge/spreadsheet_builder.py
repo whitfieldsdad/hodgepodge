@@ -15,6 +15,11 @@ import xlsxwriter
 MAX_EXCEL_ROWS = 1_048_576
 MAX_EXCEL_COLUMNS = 16_384
 
+DTYPE_FORMATS = {
+    pl.Date: "yyyy-mm-dd",
+    pl.Datetime: "yyyy-mm-dd hh:mm:ss",
+}
+
 
 @dataclass(frozen=True)
 class SheetConfig:
@@ -30,7 +35,9 @@ class SheetConfig:
 class WorkbookConfig:
     sheets: list[SheetConfig]
     trim_to_fit: bool = False
-    trim_direction: str = "up" # Most recent records first
+    trim_direction: str = "up"          # Most recent records first
+    auto_wrap_columns: bool = True
+    auto_wrap_column_width: int = 80
     drop_empty_columns: bool = False
 
 
@@ -94,16 +101,46 @@ def build_workbook(config: WorkbookConfig, output_path: str | Path) -> dict[str,
 
     with xlsxwriter.Workbook(output_path, {"nan_inf_to_errors": True}) as workbook:
         for sheet_name, df in sheets:
+            column_formats = None
+            if config.auto_wrap_columns:
+                column_formats = _get_wrapped_column_formats(df)
+
             df.write_excel(
                 workbook=workbook,
                 worksheet=sheet_name,
                 table_style="Table Style Medium 9",
-                autofit=True,
+                autofit=not config.auto_wrap_columns,
                 float_precision=5,
-                dtype_formats={
-                    pl.Date: "yyyy-mm-dd",
-                },
+                dtype_formats=DTYPE_FORMATS,
+                column_formats=column_formats,
             )
+
+            # Autofit, but cap column widths so that longer values wrap
+            if config.auto_wrap_columns:
+                worksheet = workbook.get_worksheet_by_name(sheet_name)
+                worksheet.autofit(
+                    max_width=_characters_to_pixels(config.auto_wrap_column_width)
+                )
+
+
+def _get_wrapped_column_formats(df: pl.DataFrame) -> dict[str, dict[str, Any]]:
+    column_formats = {}
+    for name, dtype in df.schema.items():
+        # Supplying a format dict for a column replaces the dtype-based number
+        # format that Polars would otherwise apply, and Polars can't resolve it
+        # for parametric dtypes (e.g. Datetime), so set it explicitly here.
+        fmt: dict[str, Any] = {"text_wrap": True}
+        num_format = DTYPE_FORMATS.get(dtype.base_type())
+        if num_format is not None:
+            fmt["num_format"] = num_format
+        column_formats[name] = fmt
+    return column_formats
+
+
+def _characters_to_pixels(width: int) -> int:
+    # Inverse of xlsxwriter's pixel/character conversion for the default font
+    # (Calibri 11: 7px per character, plus 5px of padding).
+    return int(width * 7 + 5)
 
 
 def _validate_sheet_name(name: str, seen_names: set[str]) -> None:
