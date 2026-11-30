@@ -21,8 +21,8 @@ class SheetConfig:
     name: str
     path: str
     enabled: bool = True
-    select_columns: Optional[Union[List[str], Dict[str, str]]] = None
-    drop_columns: Optional[List[str]] = None
+    select: Optional[Union[List[str], Dict[str, str]]] = None
+    drop: Optional[List[str]] = None
     replace_nan_with_null: bool = False
 
 
@@ -137,17 +137,17 @@ def _load_sheet_dataframe(sheet: SheetConfig) -> pl.DataFrame:
 def _transform_dataframe(df: pl.DataFrame, sheet: SheetConfig) -> pl.DataFrame:
     
     # Select and/or rename columns
-    if sheet.select_columns is not None:
-        if isinstance(sheet.select_columns, dict):
-            missing = set(sheet.select_columns) - set(df.columns)
+    if sheet.select is not None:
+        if isinstance(sheet.select, dict):
+            missing = set(sheet.select) - set(df.columns)
             if missing:
                 raise ValueError(f"Sheet {sheet.name!r} references missing columns: {sorted(missing)}")
 
             df = df.select(
-                pl.col(source).alias(output) for source, output in sheet.select_columns.items()
+                pl.col(source).alias(output) for source, output in sheet.select.items()
             )
         else:
-            selected_columns = list(sheet.select_columns)
+            selected_columns = list(sheet.select)
             missing = set(selected_columns) - set(df.columns)
             if missing:
                 raise ValueError(
@@ -171,7 +171,7 @@ def _transform_dataframe(df: pl.DataFrame, sheet: SheetConfig) -> pl.DataFrame:
             )
 
     # Drop specified columns
-    if sheet.drop_columns is not None:
-        df = df.drop(sheet.drop_columns)
+    if sheet.drop is not None:
+        df = df.drop(sheet.drop)
 
     return df
