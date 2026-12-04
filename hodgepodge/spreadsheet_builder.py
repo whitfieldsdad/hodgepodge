@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional, Union, Dict
@@ -54,7 +52,7 @@ def parse_workbook_config(data: dict[str, Any]) -> WorkbookConfig:
     )
 
 
-def build_workbook(config: WorkbookConfig, output_path: str | Path) -> dict[str, Any]:
+def build_workbook(config: WorkbookConfig, output_path: str | Path):
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -112,15 +110,16 @@ def build_workbook(config: WorkbookConfig, output_path: str | Path) -> dict[str,
                 autofit=not config.auto_wrap_columns,
                 float_precision=5,
                 dtype_formats=DTYPE_FORMATS,
-                column_formats=column_formats,
+                column_formats=column_formats, # type: ignore
             )
 
             # Autofit, but cap column widths so that longer values wrap
             if config.auto_wrap_columns:
                 worksheet = workbook.get_worksheet_by_name(sheet_name)
-                worksheet.autofit(
-                    max_width=_characters_to_pixels(config.auto_wrap_column_width)
-                )
+                if worksheet:
+                    worksheet.autofit(
+                        max_width=_characters_to_pixels(config.auto_wrap_column_width)
+                    )
 
 
 def _get_wrapped_column_formats(df: pl.DataFrame) -> dict[str, dict[str, Any]]:
@@ -212,3 +211,16 @@ def _transform_dataframe(df: pl.DataFrame, sheet: SheetConfig) -> pl.DataFrame:
         df = df.drop(sheet.drop)
 
     return df
+
+
+if __name__ == "__main__":
+    import click
+
+    @click.command()
+    @click.option('--config-path', '-c', required=True, help=("(JSON)"))
+    @click.option('--output-path', '-o', required=True, help="(XLSX)")
+    def main(config_path: str, output_path: str):
+        config = read_workbook_config(config_path)
+        build_workbook(config=config, output_path=output_path)
+
+    main()

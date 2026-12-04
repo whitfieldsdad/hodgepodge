@@ -37,9 +37,9 @@ def iter_dataframe_partitions(
         for df in pl.scan_parquet(path).collect_batches(chunk_size=batch_size):
             yield convert_parquet_logical_types_to_strings(df, arrow_schema)
     elif file_type == CSV:
-        yield from pl.scan_csv(path).collect_batches(chunk_size=batch_size)
+        yield from pl.scan_csv(path, infer_schema_length=None).collect_batches(chunk_size=batch_size)
     elif file_type == JSONL:
-        yield from pl.scan_ndjson(path).collect_batches(chunk_size=batch_size)
+        yield from pl.scan_ndjson(path, infer_schema_length=None).collect_batches(chunk_size=batch_size)
     else:
         raise ValueError(f'Unsupported file type {file_type} (path: {path})')
 
@@ -58,11 +58,11 @@ def read_dataframe(path: str, file_type: Optional[str] = None) -> pl.DataFrame:
         compression_type = None
 
     if file_type == CSV:
-        df = pl.read_csv(path)
+        df = pl.read_csv(path, infer_schema_length=None)
     elif file_type == JSON:
-        df = pl.read_json(path)
+        df = pl.read_json(path, infer_schema_length=None)
     elif file_type == JSONL:
-        df = pl.read_ndjson(path)
+        df = pl.read_ndjson(path, infer_schema_length=None)
     elif file_type == PARQUET:
         df = pl.read_parquet(path)
         df = convert_parquet_logical_types_to_strings(df, pq.read_schema(path))
@@ -110,7 +110,7 @@ def write_dataframe(
     elif file_type == JSONL and compression_type == GZIP:
         df.write_ndjson(path, compression=compression_type)
     elif file_type == PARQUET:
-        df.write_parquet(path, compression=compression_type)
+        df.write_parquet(path)
     elif file_type == YAML and compression_type in (None, GZIP):
         rows = df.to_dicts()
         with _open_text_file(path, 'w', compression_type) as f:
