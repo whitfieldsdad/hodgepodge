@@ -92,6 +92,7 @@ def iter_file_paths(
         include_files: bool = True,
         include_directories: bool = False,
         filename_patterns: Optional[Iterable[str]] = None,
+        excluded_filename_patterns: Optional[Iterable[str]] = None,
         follow_symlinks: bool = False) -> Iterator[str]:
     """
     Recursively search for files and directories matching the provided criteria starting from one or more root paths.
@@ -107,7 +108,11 @@ def iter_file_paths(
         for directory, subdirectories, filenames in os.walk(root, followlinks=follow_symlinks):
             if include_files:
                 for filename in filenames:
+                    
                     if filename_patterns and not any(fnmatch.fnmatch(filename, pattern) for pattern in filename_patterns):
+                        continue
+                    
+                    if excluded_filename_patterns and any(fnmatch.fnmatch(filename, pattern) for pattern in excluded_filename_patterns):
                         continue
 
                     path = os.path.join(directory, filename)
@@ -115,7 +120,11 @@ def iter_file_paths(
 
             if include_directories:
                 for subdirectory in subdirectories:
+                    
                     if filename_patterns and not any(fnmatch.fnmatch(subdirectory, pattern) for pattern in filename_patterns):
+                        continue
+                    
+                    if excluded_filename_patterns and any(fnmatch.fnmatch(subdirectory, pattern) for pattern in excluded_filename_patterns):
                         continue
 
                     path = os.path.join(directory, subdirectory)
@@ -148,6 +157,7 @@ def read_documents_from_file(path: str) -> Iterator[dict]:
     types for the same field (e.g. a string in one document and an object in another), which a dataframe column can't
     hold.
     """
+    path = get_real_path(path)
     file_type, compression_type = get_file_and_compression_type_from_path(path)
     if file_type in (JSON, JSONL):
         yield from _read_documents_from_json_file(path, file_type, compression_type)
