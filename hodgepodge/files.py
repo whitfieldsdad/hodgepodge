@@ -2,7 +2,6 @@ import dataclasses
 import fnmatch
 import gzip
 import json
-from sys import path
 import hodgepodge.strings
 import os
 import threading

@@ -20,7 +20,10 @@ class Hash:
     value: str
 
 
-def get_file_hashes(path: str, algorithms: Optional[Iterable[str]] = DEFAULT_HASH_ALGORITHMS, block_size: Optional[int] = DEFAULT_FILE_HASHING_BLOCK_SIZE) -> List[Hash]:
+def get_file_hashes(
+        path: str, 
+        algorithms: Optional[Iterable[str]] = DEFAULT_HASH_ALGORITHMS, 
+        block_size: Optional[int] = DEFAULT_FILE_HASHING_BLOCK_SIZE) -> list[Hash]:
     """
     Hash a file using one or more hashing algorithms.
     """
@@ -33,7 +36,7 @@ def get_file_hashes(path: str, algorithms: Optional[Iterable[str]] = DEFAULT_HAS
     return [Hash(algorithm=a, value=o.hexdigest()) for a, o in hashes.items()]
 
 
-def get_hashes(data: bytes, algorithms: Optional[Iterable[str]] = DEFAULT_HASH_ALGORITHMS) -> List[Hash]:
+def get_hashes(data: bytes, algorithms: Optional[Iterable[str]] = DEFAULT_HASH_ALGORITHMS) -> list[Hash]:
     """
     Hash a bytes object using one or more hashing algorithms.
     """
