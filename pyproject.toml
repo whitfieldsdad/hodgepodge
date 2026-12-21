@@ -20,6 +20,7 @@ dependencies = [
     "pyarrow>=22.0",
     "pyyaml>=6.0",
     "xlsxwriter>=3.0",
+    "rfc8785 (>=0.1.4,<0.2.0)",
 ]
 
 [project.scripts]
