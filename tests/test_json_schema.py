@@ -532,6 +532,16 @@ class TestGetJsonSchemaFromFiles(TestCase):
 class TestJsonSchemaGraphs(TestCase):
     SCHEMA = json_schema.get_json_schema_from_objects([{'a': 1, 'user': {'name': 'x', 'roles': [{'id': 1}]}}])
 
+    def test_property_names_with_dots_are_not_split(self):
+        g = json_schema.json_schema_to_nx_digraph(json_schema.get_json_schema({'a.b': 1, 'a': {'b': 1}}))
+        self.assertEqual({r'a\.b': 'a.b', 'a': 'a', 'a.b': 'b'}, dict(g.nodes(data='label')))
+        self.assertEqual([('a', 'a.b')], list(g.edges()))
+
+    def test_property_names_are_escaped_in_dot(self):
+        dot = json_schema.json_schema_to_dot(json_schema.get_json_schema({'say "hi"': 1, 'back\\slash': 1}))
+        self.assertIn(r'"say \"hi\"" [label="say \"hi\""];', dot)
+        self.assertIn(r'[label="back\\slash"];', dot)
+
     def test_json_schema_to_nx_digraph(self):
         g = json_schema.json_schema_to_nx_digraph(self.SCHEMA)
         self.assertEqual(dict(g.nodes(data='label')), {

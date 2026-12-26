@@ -69,7 +69,15 @@ def get_keys_from_json_schema(schema: dict[str, Any]) -> Iterator[str]:
     (e.g. `{"anyOf": [{"type": "string"}, {"type": "array"}]}`) 
     has a key for each form (e.g. `credit` and `credit[]`).
     """
-    keys: set[str] = set()
+    return iter(sorted(".".join(path) for path in _get_property_paths(schema)))
+
+
+def _get_property_paths(schema: dict[str, Any]) -> Set[tuple[str, ...]]:
+    """
+    Get the path of each property in a JSON schema (e.g. `("users[]", "profile", "name")`). Unlike keys, it's always clear
+    which properties are nested, even if there are dots in their names.
+    """
+    paths: set[tuple[str, ...]] = set()
 
     def walk(node: dict[str, Any], parent_keys: list[str]) -> None:
         # Values that can be one of several types (e.g. an object or null)
@@ -91,7 +99,7 @@ def get_keys_from_json_schema(schema: dict[str, Any]) -> Iterator[str]:
                 # Keys with array values (e.g. arrays of integers, arrays of objects)
                 if 'array' in types:
                     path = parent_keys + [f"{key}[]"]
-                    keys.add(".".join(path))
+                    paths.add(tuple(path))
 
                     items = branch.get("items", {})
                     if isinstance(items, dict):
@@ -101,12 +109,12 @@ def get_keys_from_json_schema(schema: dict[str, Any]) -> Iterator[str]:
                 # (i.e. strings, booleans, integers, etc.)
                 if types != {'array'}:
                     path = parent_keys + [key]
-                    keys.add(".".join(path))
+                    paths.add(tuple(path))
                     if 'object' in types:
                         walk(branch, path)
 
     walk(schema, [])
-    return iter(sorted(keys))
+    return paths
 
 
 def _get_json_schema_node_branches(node: dict) -> list[dict]:
@@ -406,18 +414,17 @@ def json_schema_to_nx_digraph(schema: dict) -> nx.DiGraph:
     """
     Generate a directed acyclic graph from the provided JSON schema.
     """
-    keys = sorted(get_keys_from_json_schema(schema))
-    
     g = nx.DiGraph()
-    for key in keys:
-        parts = key.split('.')
+    for parts in sorted(_get_property_paths(schema), key='.'.join):
+        # Escape dots in property names, so that each property has its own node
+        names = [part.replace('\\', '\\\\').replace('.', '\\.') for part in parts]
         for i in range(len(parts)):
-            node = '.'.join(parts[:i + 1])
+            node = '.'.join(names[:i + 1])
             if node not in g:
                 g.add_node(node, label=parts[i])
 
             if i > 0:
-                parent_node = '.'.join(parts[:i])
+                parent_node = '.'.join(names[:i])
                 g.add_edge(parent_node, node)
 
     return g
@@ -459,17 +466,24 @@ def json_schema_to_dot(
 
     # Perform a topological sort to ensure parent nodes are added before child nodes
     for node in nx.topological_sort(g):
-        label = node.split('.')[-1]
-        lines.append(f'{sep}"{node}" [label="{label}"];')
+        lines.append(f'{sep}{_quote_dot_string(node)} [label={_quote_dot_string(g.nodes[node]["label"])}];')
             
     # Add edges
     lines.append('')
     for source, target in g.edges():
-        lines.append(f'{sep}"{source}" -> "{target}";')
+        lines.append(f'{sep}{_quote_dot_string(source)} -> {_quote_dot_string(target)};')
     lines.append('')
 
     lines.append('}')
     return "\n".join(lines)
+
+
+def _quote_dot_string(value: str) -> str:
+    """
+    Quote and escape a value for use as a DOT identifier or attribute value.
+    """
+    value = value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+    return f'"{value}"'
 
 
 def json_schema_to_dot_file(schema: dict, output_file: str, indent: int = DEFAULT_DOT_INDENT):
