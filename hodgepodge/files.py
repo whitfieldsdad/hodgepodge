@@ -13,7 +13,6 @@ from hodgepodge.constants import FILE_EXTENSIONS_TO_FILE_TYPES, FILE_TYPES_TO_FI
 from hodgepodge.hashing import DEFAULT_FILE_HASHING_BLOCK_SIZE, Hash
 from hodgepodge import hashing, dataframes
 import concurrent.futures
-import contextlib
 
 INCLUDE_HASHES = False
 INCLUDE_SIZE = False
@@ -264,25 +263,6 @@ def expand_glob(path: str) -> List[str]:
     if glob.has_magic(path) and not os.path.lexists(path):
         return sorted({os.path.realpath(match) for match in glob.iglob(path, recursive=True)})
     return [os.path.realpath(path)]
-
-
-@contextlib.contextmanager
-def replace_file_when_complete(path: str) -> Iterator[str]:
-    """
-    Yield a temporary path to write to, and move it to the provided path on success.
-
-    This way, a file that exists is always complete, even if an earlier run was interrupted.
-    """
-    directory, filename = os.path.split(path)
-
-    # Keep the file extension, since it can determine the output format (e.g. PNG or SVG)
-    temp_path = os.path.join(directory, f'.tmp-{filename}')
-    try:
-        yield temp_path
-        os.replace(temp_path, path)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(temp_path)
 
 
 def replace_file_extension(input_path: str, output_file_type: str, output_compression_type: Optional[str] = None) -> str:

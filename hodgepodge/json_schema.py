@@ -636,6 +636,19 @@ def _exit_immediately_on_ctrl_c() -> Iterator[None]:
         signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
+@contextlib.contextmanager
+def _remove_file_on_failure(path: str) -> Iterator[None]:
+    """
+    Remove a file if it couldn't be written, so that it isn't mistaken for a complete file.
+    """
+    try:
+        yield
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+        raise
+
+
 def generate_json_schema_views_of_file(
         input_file: str,
         generate_all: bool = False,
@@ -685,30 +698,30 @@ def generate_json_schema_views_of_file(
     # Write the JSON schema to a file
     if generate_json_schema_file:
         echo(f"Writing JSON schema to: {json_schema_path}")
-        with hodgepodge.files.replace_file_when_complete(json_schema_path) as path:
-            with open(path, 'w') as f:
+        with _remove_file_on_failure(json_schema_path):
+            with open(json_schema_path, 'w') as f:
                 json.dump(schema, f, indent=JSON_INDENT)
         written.append(json_schema_path)
 
     # Write the JSON schema to a DOT file
     if generate_dot_file:
         echo(f"Writing graph view of JSON schema to DOT file: {dot_path}")
-        with hodgepodge.files.replace_file_when_complete(dot_path) as path:
-            json_schema_to_dot_file(schema, path)
+        with _remove_file_on_failure(dot_path):
+            json_schema_to_dot_file(schema, dot_path)
         written.append(dot_path)
 
     # Write the JSON schema to a PNG file
     if generate_png_file:
         echo(f"Writing graph view of JSON schema to PNG file: {png_path}")
-        with hodgepodge.files.replace_file_when_complete(png_path) as path:
-            json_schema_to_image_file(schema, path)
+        with _remove_file_on_failure(png_path):
+            json_schema_to_image_file(schema, png_path)
         written.append(png_path)
 
     # Write the JSON schema to a SVG file
     if generate_svg_file:
         echo(f"Writing graph view of JSON schema to SVG file: {svg_path}")
-        with hodgepodge.files.replace_file_when_complete(svg_path) as path:
-            json_schema_to_image_file(schema, path)
+        with _remove_file_on_failure(svg_path):
+            json_schema_to_image_file(schema, svg_path)
         written.append(svg_path)
 
     return written

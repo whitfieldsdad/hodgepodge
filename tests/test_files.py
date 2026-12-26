@@ -147,24 +147,3 @@ class TestFiles(TestCase):
                         self.assertEqual(rows, result)
                     finally:
                         os.remove(temp_file.name)
-
-
-class TestReplaceFileWhenComplete(TestCase):
-    def test_file_is_only_replaced_on_success(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, 'a.png')
-            with files.replace_file_when_complete(path) as temp_path:
-                self.assertTrue(temp_path.endswith('.png'))
-                with open(temp_path, 'w') as f:
-                    f.write('complete')
-                self.assertFalse(os.path.exists(path))
-
-            with self.assertRaises(ValueError):
-                with files.replace_file_when_complete(path) as temp_path:
-                    with open(temp_path, 'w') as f:
-                        f.write('partial')
-                    raise ValueError()
-
-            with open(path) as f:
-                self.assertEqual('complete', f.read())
-            self.assertEqual(['a.png'], os.listdir(directory))
