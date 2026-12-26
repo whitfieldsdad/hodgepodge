@@ -1,10 +1,19 @@
+import contextlib
+import functools
+
+import click
+
+from hodgepodge.concurrency import DEFAULT_MAX_THREADS, map_with_threads
+from hodgepodge.constants import JSON_INDENT
 from hodgepodge.dataframes import DEFAULT_BATCH_SIZE
 from dataclasses import dataclass
 import gzip
 import json
 import os
+import signal
 import subprocess
 import tempfile
+import hodgepodge.files
 import hodgepodge.dataframes
 import hodgepodge.iterators
 from typing import Any, Iterable, Iterator, Optional, Set, Union
@@ -19,6 +28,12 @@ from hodgepodge.json_encoder import JSONEncoder
 
 
 DEFAULT_DOT_INDENT = 4
+
+# Setting the DPI of an SVG file crops it, since Graphviz scales the drawing without scaling the `viewBox`
+_GRAPHVIZ_OPTIONS = {
+    'png': ['-Tpng', '-Gdpi=300'],
+    'svg': ['-Tsvg'],
+}
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +135,10 @@ def get_json_schema(o: Any, json_encoder_cls: type = JSONEncoder) -> dict:
 
 
 # TODO
-def get_json_schema_from_file(path: str, batch_size: int = DEFAULT_BATCH_SIZE) -> dict:
+def get_json_schema_from_file(
+        path: str,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+        ignored_properties: Optional[Iterable[str]] = None) -> dict:
     """
     Generate a JSON schema from the documents in the specified input file.
 
@@ -136,6 +154,8 @@ def get_json_schema_from_file(path: str, batch_size: int = DEFAULT_BATCH_SIZE) -
 
     Parquet and CSV files are read `batch_size` rows at a time, and JSONL files are read one line at a time, so these
     files can be larger than memory. JSON and YAML files are read into memory all at once.
+
+    Any `ignored_properties` (e.g. `user.name`, `users[].name`) are left out of the schema.
     """
     if path.endswith(('.parquet', '.csv', '.csv.gz')):
         schema = get_json_schema_from_dataframes(hodgepodge.dataframes.iter_dataframe_partitions(path, batch_size=batch_size))
@@ -159,21 +179,74 @@ def get_json_schema_from_file(path: str, batch_size: int = DEFAULT_BATCH_SIZE) -
     else:
         raise ValueError(f'Unsupported file type (path: {path})')
 
-    return schema
+    return _drop_properties_from_json_schema(schema, ignored_properties)
 
 
-def get_json_schema_from_objects(objects: Iterable[Any]) -> dict:
+def is_json_like_file(path: str) -> bool:
+    """
+    Checks if the file is JSON-like (i.e. we can convert to JSON or JSONL)
+    """
+    extensions = {
+        '.json', '.json.gz',
+        '.jsonl', '.jsonl.gz',
+        '.yaml', '.yml', '.yaml.gz', '.yml.gz',
+        '.parquet',
+        '.csv', '.csv.gz'
+    }
+    return any(path.endswith(ext) for ext in extensions)
+
+
+def get_json_schema_from_objects(objects: Iterable[Any], ignored_properties: Optional[Iterable[str]] = None) -> dict:
     """
     Generate a JSON schema that describes each of the provided objects
     (e.g. a list of dictionaries).
 
     Only JSON types are supported
     (e.g. dates and timestamps must be converted to strings first).
+
+    Any `ignored_properties` (e.g. `user.name`, `users[].name`) are left out of the schema.
     """
     builder = genson.SchemaBuilder()
     for o in objects:
         builder.add_object(o)
-    return builder.to_schema()
+    return _drop_properties_from_json_schema(builder.to_schema(), ignored_properties)
+
+
+def _drop_properties_from_json_schema(schema: dict, ignored_properties: Optional[Iterable[str]]) -> dict:
+    """
+    Copy a JSON schema without the specified properties or anything nested in them.
+
+    Properties use the same notation as `get_keys_from_json_schema`, but the `[]` after array properties is optional
+    (i.e. `tags` and `tags[]` both drop the `tags` property). Properties that aren't in the schema have no effect.
+    """
+    ignored = {key.replace('[]', '') for key in ignored_properties or ()}
+    if not ignored:
+        return schema
+
+    def walk(node: Any, prefix: str) -> Any:
+        if not isinstance(node, dict):
+            return node
+
+        node = dict(node)
+        if 'anyOf' in node:
+            node['anyOf'] = [walk(branch, prefix) for branch in node['anyOf']]
+        if 'items' in node:
+            node['items'] = walk(node['items'], prefix)
+        if 'properties' in node:
+            node['properties'] = {
+                key: walk(value, f'{prefix}{key}.')
+                for key, value in node['properties'].items() if prefix + key not in ignored
+            }
+        if 'required' in node:
+            node['required'] = [key for key in node['required'] if prefix + key not in ignored]
+
+        # Objects without any (required) properties don't have these keywords
+        for keyword in ('properties', 'required'):
+            if keyword in node and not node[keyword]:
+                del node[keyword]
+        return node
+
+    return walk(schema, '')
 
 
 def get_json_schema_from_dataframes(dfs: Iterable[pl.DataFrame]) -> dict:
@@ -238,7 +311,8 @@ def _get_scalar_json_type(dtype: pl.DataType) -> Optional[str]:
 
 def get_json_schema_from_files(
         paths: Union[str, Iterable[str]],
-        max_workers: Optional[int] = None) -> dict:
+        max_workers: Optional[int] = DEFAULT_MAX_THREADS,
+        ignored_properties: Optional[Iterable[str]] = None) -> dict:
     """
     Generate a JSON schema using data from multiple files.
 
@@ -249,6 +323,10 @@ def get_json_schema_from_files(
     - YAML (.yaml, .yml, .yaml.gz, .yml.gz)
     - Parquet (.parquet)
     - CSV (.csv, .csv.gz)
+
+    A `ValueError` is raised if any of the files have an unsupported type.
+
+    Any `ignored_properties` (e.g. `user.name`, `users[].name`) are left out of the schema.
     """
     if isinstance(paths, str):
         paths = [paths]
@@ -257,7 +335,7 @@ def get_json_schema_from_files(
         schemas = list(executor.map(get_json_schema_from_file, paths))
 
     schema = merge_json_schemas(schemas)
-    return schema
+    return _drop_properties_from_json_schema(schema, ignored_properties)
 
 
 def _open_text_file_for_reading(path: str, encoding: str = 'utf-8'):
@@ -421,7 +499,13 @@ def json_schema_to_image_file(schema: dict, output_file: str, indent: int = DEFA
     with tempfile.NamedTemporaryFile() as fp:
         fp.write(dot.encode())
         fp.flush()
-        subprocess.run(['dot', f'-T{output_format}', '-Gdpi=300', fp.name, '-o', output_file], check=True)
+
+        # If interrupted (e.g. CTRL+C), Graphviz renders the image again and writes it to stdout despite `-o`
+        subprocess.run(
+            ['dot', *_GRAPHVIZ_OPTIONS[output_format], fp.name, '-o', output_file],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
 
 
 def json_schema_to_image(schema: dict, output_format: str, indent: int = DEFAULT_DOT_INDENT) -> bytes:
@@ -440,7 +524,7 @@ def json_schema_to_image(schema: dict, output_format: str, indent: int = DEFAULT
     with tempfile.NamedTemporaryFile() as fp:
         fp.write(dot.encode())
         fp.flush()
-        p = subprocess.run(['dot', f'-T{output_format}', '-Gdpi=300', fp.name], capture_output=True, check=True)
+        p = subprocess.run(['dot', *_GRAPHVIZ_OPTIONS[output_format], fp.name], capture_output=True, check=True)
         return p.stdout
 
 
@@ -458,3 +542,177 @@ def json_schema_file_to_image_file(input_file: str, output_file: str, indent: in
     """
     schema = _read_json_file(input_file)
     json_schema_to_image_file(schema, output_file, indent=indent)
+
+
+@click.group()
+def _main():
+    """
+    Generate JSON schemas
+    """
+
+@_main.command('generate')
+@click.option('--input-path', '-i', 'input_paths', multiple=True, help='File, directory, or glob pattern (quote globs to stop the shell from expanding them)')
+@click.option('-p', '--filename-pattern', 'filename_patterns', multiple=True)
+@click.option('-x', '--exclude-filename-pattern', 'exclude_filename_patterns', multiple=True)
+@click.option('--generate-all', is_flag=True, default=False)
+@click.option('--generate-json-schema-file', is_flag=True, default=False)
+@click.option('--generate-dot-file', is_flag=True, default=False)
+@click.option('--generate-png-file', is_flag=True, default=False)
+@click.option('--generate-svg-file', is_flag=True, default=False)
+@click.option('--max-threads', type=click.IntRange(min=1), default=DEFAULT_MAX_THREADS, show_default=True, help='Maximum number of files to process at once (lower values use less memory)')
+@click.option('--overwrite/--no-overwrite', default=True, show_default=True, help='Regenerate output files that already exist, or skip them')
+def _generate_json_schema_views(
+    input_paths: list[str], 
+    filename_patterns: list[str],
+    exclude_filename_patterns: list[str],
+    generate_all: bool,
+    generate_json_schema_file: bool, 
+    generate_dot_file: bool, 
+    generate_png_file: bool, 
+    generate_svg_file: bool,
+    max_threads: int,
+    overwrite: bool):
+    """
+    Generate and visualize the structure of any JSON-like file (e.g. JSON, JSONL, YAML, CSV, Parquet)
+    """
+    if generate_all:
+        generate_json_schema_file = True
+        generate_dot_file = True
+        generate_png_file = True
+        generate_svg_file = True
+
+    elif not any((generate_json_schema_file, generate_dot_file, generate_png_file, generate_svg_file)):
+        generate_json_schema_file = True
+
+    input_files = sorted(hodgepodge.files.iter_file_paths(
+        input_paths,
+        filename_patterns=filename_patterns,
+        excluded_filename_patterns=exclude_filename_patterns,
+        include_files=True,
+        include_directories=False,
+    ))
+    input_files = [f for f in input_files if is_json_like_file(f)]
+    input_files = [f for f in input_files if '.json-schema.json' not in f]
+    if not input_files:
+        raise click.ClickException(f"No matching files found for: {', '.join(input_paths) or '(no input paths provided)'}")
+
+    failed = 0
+    f = functools.partial(
+        generate_json_schema_views_of_file,
+        generate_all=generate_all,
+        generate_json_schema_file=generate_json_schema_file,
+        generate_dot_file=generate_dot_file,
+        generate_png_file=generate_png_file,
+        generate_svg_file=generate_svg_file,
+        overwrite=overwrite,
+    )
+    with _exit_immediately_on_ctrl_c():
+        for result in map_with_threads(f, input_files, max_threads=max_threads):
+            if result.error:
+                failed += 1
+                click.echo(f'Failed to generate JSON schema views for {result.item} - {result.error}', err=True)
+
+    if failed:
+        raise click.ClickException(f'Failed to process {failed} of {len(input_files)} files')
+
+
+@contextlib.contextmanager
+def _exit_immediately_on_ctrl_c() -> Iterator[None]:
+    """
+    Let the operating system kill the process on CTRL+C, including any running threads.
+
+    Python threads can't be cancelled, and `KeyboardInterrupt` is only raised once the main thread gets the GIL, which
+    can take a long time while worker threads are parsing large files.
+    """
+    # Leave SIGINT alone if it's ignored (e.g. background jobs) or has a custom handler
+    if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        yield
+        return
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def generate_json_schema_views_of_file(
+        input_file: str,
+        generate_all: bool = False,
+        generate_json_schema_file: bool = False,
+        generate_dot_file: bool = False,
+        generate_png_file: bool = False,
+        generate_svg_file: bool = False,
+        overwrite: bool = True,
+        quiet: bool = False) -> list[str]:
+    """
+    Write the JSON schema of a JSON-like file, and graph views of it, next to the input file.
+
+    Output files that already exist are skipped unless `overwrite` is set. Returns the paths of the files written.
+    """
+    if generate_all:
+        generate_json_schema_file = True
+        generate_dot_file = True
+        generate_png_file = True
+        generate_svg_file = True
+
+    echo = (lambda message: None) if quiet else click.echo
+    written = []
+
+    json_schema_path = input_file + '.json-schema.json'
+    dot_path = input_file + '.json-schema.dot'
+    png_path = input_file + '.json-schema.dot.png'
+    svg_path = input_file + '.json-schema.dot.svg'
+
+    def should_write(enabled: bool, path: str) -> bool:
+        if enabled and not overwrite and os.path.exists(path):
+            echo(f"Skipping existing file: {path}")
+            return False
+        return enabled
+
+    generate_json_schema_file = should_write(generate_json_schema_file, json_schema_path)
+    generate_dot_file = should_write(generate_dot_file, dot_path)
+    generate_png_file = should_write(generate_png_file, png_path)
+    generate_svg_file = should_write(generate_svg_file, svg_path)
+
+    # Avoid parsing the input file if there's nothing to write
+    if not any((generate_json_schema_file, generate_dot_file, generate_png_file, generate_svg_file)):
+        return written
+
+    echo(f'Generating JSON schema from `{input_file}`')
+    schema = get_json_schema_from_file(input_file)
+
+    # Write the JSON schema to a file
+    if generate_json_schema_file:
+        echo(f"Writing JSON schema to: {json_schema_path}")
+        with hodgepodge.files.replace_file_when_complete(json_schema_path) as path:
+            with open(path, 'w') as f:
+                json.dump(schema, f, indent=JSON_INDENT)
+        written.append(json_schema_path)
+
+    # Write the JSON schema to a DOT file
+    if generate_dot_file:
+        echo(f"Writing graph view of JSON schema to DOT file: {dot_path}")
+        with hodgepodge.files.replace_file_when_complete(dot_path) as path:
+            json_schema_to_dot_file(schema, path)
+        written.append(dot_path)
+
+    # Write the JSON schema to a PNG file
+    if generate_png_file:
+        echo(f"Writing graph view of JSON schema to PNG file: {png_path}")
+        with hodgepodge.files.replace_file_when_complete(png_path) as path:
+            json_schema_to_image_file(schema, path)
+        written.append(png_path)
+
+    # Write the JSON schema to a SVG file
+    if generate_svg_file:
+        echo(f"Writing graph view of JSON schema to SVG file: {svg_path}")
+        with hodgepodge.files.replace_file_when_complete(svg_path) as path:
+            json_schema_to_image_file(schema, path)
+        written.append(svg_path)
+
+    return written
+
+
+if __name__ == "__main__":
+    _main()

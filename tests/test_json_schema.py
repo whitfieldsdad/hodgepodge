@@ -5,12 +5,14 @@ import os
 import shutil
 import tempfile
 import uuid
-from unittest import TestCase, skipUnless
+from unittest import TestCase, mock, skipUnless
 
+from click.testing import CliRunner
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 import subprocess
+import sys
 import yaml
 
 from hodgepodge import dataframes, json_schema
@@ -622,7 +624,112 @@ class TestJsonSchemaFiles(TestCase):
                     self.assertTrue(f.read().startswith(magic))
 
     @skipUnless(shutil.which('dot'), 'Graphviz is not installed')
+    def test_svg_images_are_not_cropped(self):
+        path = os.path.join(self.tempdir, 'schema.svg')
+        json_schema.json_schema_to_image_file(self.SCHEMA, path)
+        with open(path) as f:
+            self.assertIn('scale(1 1)', f.read())
+        self.assertIn(b'scale(1 1)', json_schema.json_schema_to_image(self.SCHEMA, 'svg'))
+
+    @skipUnless(os.name == 'posix', 'Uses a shell script in place of Graphviz')
+    def test_json_schema_to_image_file_discards_graphviz_stdout(self):
+        """
+        Graphviz writes the image to stdout if it's interrupted (e.g. CTRL+C), which would end up in the terminal.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            dot = os.path.join(directory, 'dot')
+            with open(dot, 'w') as f:
+                f.write('#!/bin/sh\necho binary-data\n')
+            os.chmod(dot, 0o755)
+
+            code = f"from hodgepodge import json_schema; json_schema.json_schema_to_image_file({self.SCHEMA!r}, 'schema.png')"
+            env = {**os.environ, 'PATH': directory + os.pathsep + os.environ['PATH']}
+            p = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, check=True)
+        self.assertEqual(b'', p.stdout)
+
+    @skipUnless(shutil.which('dot'), 'Graphviz is not installed')
     def test_json_schema_to_image_file_raises_if_graphviz_fails(self):
         path = os.path.join(self.tempdir, 'missing-directory', 'schema.png')
         with self.assertRaises(subprocess.CalledProcessError):
             json_schema.json_schema_to_image_file(self.SCHEMA, path)
+
+
+class TestGenerateCommand(TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tempdir)
+
+    def _write(self, name: str, content: str) -> str:
+        path = os.path.join(self.tempdir, name)
+        with open(path, 'w') as f:
+            f.write(content)
+        return path
+
+    def _generate(self, input_path: str, *args: str):
+        return CliRunner().invoke(json_schema._main, ['generate', '-i', input_path, *args])
+
+    def _read(self, path: str) -> bytes:
+        with open(path, 'rb') as f:
+            return f.read()
+
+    def test_generate(self):
+        path = self._write('a.json', '{"a": 1}')
+        result = self._generate(os.path.join(self.tempdir, '*.json'))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertTrue(os.path.exists(path + '.json-schema.json'))
+
+    def test_generate_fails_if_no_files_match(self):
+        result = self._generate(os.path.join(self.tempdir, 'missing-*'))
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('No matching files found', result.output)
+
+    def test_generate_fails_if_any_file_fails_but_processes_the_rest(self):
+        self._write('bad.json', '{')
+        good = self._write('good.json', '{"a": 1}')
+        result = self._generate(self.tempdir)
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('Failed to process 1 of 2 files', result.output)
+        self.assertTrue(os.path.exists(good + '.json-schema.json'))
+
+    @skipUnless(shutil.which('dot'), 'Graphviz is not installed')
+    def test_generate_overwrite(self):
+        path = self._write('a.json', '{"a": 1}')
+        outputs = [path + ext for ext in ('.json-schema.json', '.json-schema.dot', '.json-schema.dot.png', '.json-schema.dot.svg')]
+        for args, overwritten in [((), True), (('--overwrite',), True), (('--no-overwrite',), False)]:
+            with self.subTest(args=args):
+                for output in outputs:
+                    self._write(os.path.basename(output), 'old')
+                result = self._generate(path, '--generate-all', *args)
+                self.assertEqual(result.exit_code, 0, result.output)
+                for output in outputs:
+                    self.assertEqual(overwritten, self._read(output) != b'old', output)
+
+    def test_generate_no_overwrite_writes_missing_files(self):
+        path = self._write('a.json', '{"a": 1}')
+        self._write('a.json.json-schema.json', 'old')
+        result = self._generate(path, '--generate-json-schema-file', '--generate-dot-file', '--no-overwrite')
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(b'old', self._read(path + '.json-schema.json'))
+        self.assertIn(b'digraph', self._read(path + '.json-schema.dot'))
+
+    def test_generate_does_not_leave_partial_files_on_failure(self):
+        def fail(schema, output_file):
+            with open(output_file, 'w') as f:
+                f.write('partial')
+            raise OSError('disk full')
+
+        path = self._write('a.json', '{"a": 1}')
+        with mock.patch.object(json_schema, 'json_schema_to_dot_file', fail):
+            result = self._generate(path, '--generate-dot-file')
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(['a.json'], os.listdir(self.tempdir))
+
+    def test_generate_json_schema_views_of_file_returns_written_files(self):
+        path = self._write('a.json', '{"a": 1}')
+        self._write('a.json.json-schema.json', 'old')
+        for expected in [[path + '.json-schema.dot'], []]:
+            written = json_schema.generate_json_schema_views_of_file(
+                path, generate_json_schema_file=True, generate_dot_file=True, overwrite=False, quiet=True)
+            self.assertEqual(expected, written)
