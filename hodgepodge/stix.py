@@ -5,7 +5,7 @@ from typing import Iterable, Iterator, List, Optional
 
 import uuid
 
-from hodgepodge.constants import JSON_INDENT
+JSON_INDENT = 4
 
 DEFAULT_STIX_BUNDLE_FILENAME = 'stix2-bundle.json'
 

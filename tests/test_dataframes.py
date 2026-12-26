@@ -597,7 +597,7 @@ class TestReadWriteDataFrameEdgeCases(TestCase):
 
     def test_read_jsonl_file_with_fields_that_change_type(self):
         """
-        Polars can't read documents whose fields change type into a dataframe (use `files.read_documents_from_file`).
+        Polars converts fields that change type to strings (use `files.read_documents_from_file` to keep their types).
         """
         import json
 
@@ -606,5 +606,6 @@ class TestReadWriteDataFrameEdgeCases(TestCase):
             for row in [{'g': None}] * 150 + [{'g': 'x'}, {'g': {'k': 'v'}}]:
                 f.write(json.dumps(row) + '\n')
 
-        with self.assertRaises(pl.exceptions.ComputeError):
-            dataframes.read_dataframe(path)
+        df = dataframes.read_dataframe(path)
+        self.assertEqual(df.schema, {'g': pl.String})
+        self.assertEqual(df['g'].to_list(), [None] * 150 + ['x', '{"k": "v"}'])
